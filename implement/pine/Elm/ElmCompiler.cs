@@ -1,6 +1,6 @@
-using ElmTime.ElmInteractive;
 using Pine.Core;
 using Pine.Core.Elm;
+using Pine.Core.PopularEncodings;
 using Pine.Elm019;
 using System;
 using System.Collections.Concurrent;
@@ -9,6 +9,8 @@ using System.Collections.Immutable;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
+
+using ElmInteractiveEnvironment = Pine.Core.CodeAnalysis.ElmInteractiveEnvironment;
 
 namespace Pine.Elm;
 
@@ -99,7 +101,7 @@ public class ElmCompiler
         ElmInteractiveEnvironment.FunctionRecord InitState,
         ElmInteractiveEnvironment.FunctionRecord HandleRequestInCurrentWorkspace);
 
-    private static readonly PineVM.PineVMParseCache parseCache = new();
+    private static readonly Core.CodeAnalysis.PineVMParseCache s_parseCache = new();
 
     private ElmCompiler(
         PineValue compilerEnvironment,
@@ -364,7 +366,7 @@ public class ElmCompiler
                 rootFilePaths);
 
         return
-            InteractiveSessionPine.CompileInteractiveEnvironment(
+            ElmTime.ElmInteractive.InteractiveSessionPine.CompileInteractiveEnvironment(
                 appCodeTree:
                 appCodeFilteredForRoots is null
                 ?
@@ -418,7 +420,7 @@ public class ElmCompiler
                 interactiveEnvironment: compiledEnv,
                 moduleName: "ElmCompiler",
                 declarationName: "compileParsedInteractiveSubmission",
-                parseCache);
+                s_parseCache);
 
         {
             if (parseCompileSubmissionResult.IsErrOrNull() is { } err)
@@ -438,7 +440,7 @@ public class ElmCompiler
                 interactiveEnvironment: compiledEnv,
                 moduleName: "ElmCompiler",
                 declarationName: "expandElmInteractiveEnvironmentWithModules",
-                parseCache);
+                s_parseCache);
 
         {
             if (parseExpandEnvWithModulesResult.IsErrOrNull() is { } err)
@@ -458,7 +460,7 @@ public class ElmCompiler
                 interactiveEnvironment: compiledEnv,
                 moduleName: "Elm.Parser",
                 declarationName: "parseToFile",
-                parseCache);
+                s_parseCache);
 
         {
             if (parseParseToFileResult.IsErrOrNull() is { } err)
@@ -478,7 +480,7 @@ public class ElmCompiler
                 interactiveEnvironment: compiledEnv,
                 moduleName: "ElmInteractiveSubmissionParser",
                 declarationName: "parseInteractiveSubmissionFromString",
-                parseCache);
+                s_parseCache);
 
         /*
         Currently not required because module ElmInteractiveSubmissionParser is not shipped with older versions we sometimes load here.
@@ -511,14 +513,14 @@ public class ElmCompiler
                     interactiveEnvironment: compiledEnv,
                     moduleName: "LanguageService",
                     declarationName: "initLanguageServiceState",
-                    parseCache);
+                    s_parseCache);
 
             var parseHandleRequest =
                 ElmInteractiveEnvironment.ParseFunctionFromElmModule(
                     interactiveEnvironment: compiledEnv,
                     moduleName: "LanguageService",
                     declarationName: "handleRequestInCurrentWorkspace",
-                    parseCache);
+                    s_parseCache);
 
             if (parseInitStateResult.IsOkOrNullable() is { } parseInitOk &&
                 parseHandleRequest.IsOkOrNullable() is { } parseHandleRequestOk)
@@ -873,29 +875,21 @@ public class ElmCompiler
                 System.IO.FileMode.Open,
                 System.IO.FileAccess.Read);
 
-        var envDictResult =
-            BundledElmEnvironmentsJson.LoadBundledCompiledEnvironments(
-                sourceFile,
-                gzipDecompress: filePath.EndsWith(".gzip", StringComparison.OrdinalIgnoreCase));
+        System.IO.Stream decompressedStream = sourceFile;
 
+        if (filePath.EndsWith(".gzip", StringComparison.OrdinalIgnoreCase))
         {
-            if (envDictResult.IsErrOrNull() is { } err)
-            {
-                return "Failed loading Elm compiler from bundle: " + err;
-            }
+            decompressedStream = new System.IO.Compression.GZipStream(sourceFile, System.IO.Compression.CompressionMode.Decompress);
         }
 
-        if (envDictResult.IsOkOrNull() is not { } envDict)
-        {
-            throw new NotImplementedException(
-                "Unexpected result type: " + envDictResult.GetType());
-        }
+        using var stream = new System.IO.MemoryStream();
 
-        var compiledEnv =
-            envDict.Values
-            .OfType<PineValue.ListValue>()
-            .OrderByDescending(list => list.NodesCount)
-            .First();
+        decompressedStream.CopyTo(stream);
+        stream.Seek(0, System.IO.SeekOrigin.Begin);
+
+        var fileContent = stream.ToArray();
+
+        var compiledEnv = PineValueBinaryEncoding.DecodeRoot(fileContent);
 
         return ElmCompilerFromEnvValue(compiledEnv);
     }

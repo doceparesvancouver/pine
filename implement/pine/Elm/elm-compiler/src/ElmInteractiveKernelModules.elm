@@ -31,14 +31,14 @@ import Bytes
 
 
 type Encoder
-  = I8 Int
-  | I16 Endianness Int
-  | I32 Endianness Int
-  | U8 Int
-  | U16 Endianness Int
-  | U32 Endianness Int
-  | SequenceEncoder (List Encoder)
-  | BytesEncoder Bytes.Bytes
+    = I8 Int
+    | I16 Endianness Int
+    | I32 Endianness Int
+    | U8 Int
+    | U16 Endianness Int
+    | U32 Endianness Int
+    | SequenceEncoder (List Encoder)
+    | BytesEncoder Bytes.Bytes
 
 
 encode : Encoder -> Bytes.Bytes
@@ -119,6 +119,255 @@ encodeBlob builder =
                                 , Pine_kernel.skip [ 1, 0x00FFFFFF ]
                                 ]
                             ]
+            in
+            if Pine_kernel.equal [ e, Bytes.LE ] then
+                littleEndian
+
+            else
+                Pine_kernel.reverse littleEndian
+
+        U8 n ->
+            Pine_kernel.take [ 1, Pine_kernel.reverse n ]
+
+        U16 e n ->
+            let
+                littleEndian =
+                    Pine_kernel.take
+                        [ 2
+                        , Pine_kernel.concat
+                            [ Pine_kernel.reverse
+                                (Pine_kernel.skip [ 1, n ])
+                            , Pine_kernel.skip [ 1, 0 ]
+                            ]
+                        ]
+            in
+            if Pine_kernel.equal [ e, Bytes.LE ] then
+                littleEndian
+
+            else
+                Pine_kernel.reverse littleEndian
+
+        U32 e n ->
+            let
+                littleEndian =
+                    Pine_kernel.take
+                        [ 4
+                        , Pine_kernel.concat
+                            [ Pine_kernel.reverse
+                                (Pine_kernel.skip [ 1, n ])
+                            , Pine_kernel.skip [ 2, 0x01000000 ]
+                            ]
+                        ]
+            in
+            if Pine_kernel.equal [ e, Bytes.LE ] then
+                littleEndian
+
+            else
+                Pine_kernel.reverse littleEndian
+
+        SequenceEncoder bs ->
+            if Pine_kernel.equal [ bs, [] ] then
+                Pine_kernel.take [ 0, 0 ]
+
+            else
+                Pine_kernel.concat (List.map encodeBlob bs)
+
+        BytesEncoder (Bytes.Elm_Bytes blob) ->
+            blob
+
+
+-- INTEGERS
+
+
+{-| Encode integers from `0` to `255` in one byte.
+-}
+unsignedInt8 : Int -> Encoder
+unsignedInt8 int =
+    U8 int
+
+
+signedInt8 : Int -> Encoder
+signedInt8 int =
+    I8 int
+
+
+{-| Encode integers from `0` to `65535` in two bytes.
+-}
+unsignedInt16 : Endianness -> Int -> Encoder
+unsignedInt16 int =
+    U16 int
+
+
+signedInt16 : Endianness -> Int -> Encoder
+signedInt16 int =
+    I16 int
+
+
+{-| Encode integers from `0` to `4294967295` in four bytes.
+-}
+unsignedInt32 : Endianness -> Int -> Encoder
+unsignedInt32 int =
+    U32 int
+
+
+signedInt32 : Endianness -> Int -> Encoder
+signedInt32 int =
+    I32 int
+
+
+bytes : Bytes.Bytes -> Encoder
+bytes bytes =
+    BytesEncoder bytes
+
+
+sequence : List Encoder -> Encoder
+sequence builders =
+    SequenceEncoder builders
+
+
+string : String -> Encoder
+string (String charsBytes) =
+    BytesEncoder
+        (Bytes.Elm_Bytes (encodeCharsAsBlob charsBytes))
+
+
+encodeCharsAsBlob : Int -> Int
+encodeCharsAsBlob charsBytes =
+    encodeCharsAsBlobHelp emptyBlob 0 charsBytes
+
+
+encodeCharsAsBlobHelp : Int -> Int -> Int -> Int
+encodeCharsAsBlobHelp acc offset charsBytes =
+    let
+        nextChar =
+            Pine_kernel.take [ 4, Pine_kernel.skip [ offset, charsBytes ] ]
+    in
+    if Pine_kernel.equal [ Pine_kernel.length nextChar, 0 ] then
+        acc
+
+    else
+        encodeCharsAsBlobHelp
+            (Pine_kernel.concat [ acc, encodeCharAsBlob nextChar ])
+            (Pine_kernel.int_add [ offset, 4 ])
+            charsBytes
+
+
+encodeCharAsBlob : Char -> Int
+encodeCharAsBlob char =
+    let
+        code =
+            Char.toCode char
+    in
+    if Pine_kernel.int_is_sorted_asc [ code, 0x7F ] then
+        -- 1-byte encoding
+        Pine_kernel.skip
+            [ 1
+            , code
+            ]
+
+    else if Pine_kernel.int_is_sorted_asc [ code, 0x07FF ] then
+        -- 2-byte encoding
+        let
+            byte1 =
+                Pine_kernel.bit_or
+                    [ 0xC0
+                    , code // 64
+                    ]
+
+            byte2 =
+                Pine_kernel.bit_or
+                    [ maskSingleByteMSB
+                    , Pine_kernel.bit_and [ 63, code ]
+                    ]
+        in
+        Pine_kernel.concat
+            [ Pine_kernel.bit_and [ byte1, maskSingleByte ]
+            , Pine_kernel.bit_and [ byte2, maskSingleByte ]
+            ]
+
+    else if Pine_kernel.int_is_sorted_asc [ code, 0xFFFF ] then
+        -- 3-byte encoding
+        let
+            byte1 =
+                Pine_kernel.bit_or
+                    [ 0xE0
+                    , code // 4096
+                    ]
+
+            byte2 =
+                Pine_kernel.bit_or
+                    [ maskSingleByteMSB
+                    , Pine_kernel.bit_and [ 63, code // 64 ]
+                    ]
+
+            byte3 =
+                Pine_kernel.bit_or
+                    [ maskSingleByteMSB
+                    , Pine_kernel.bit_and [ 63, code ]
+                    ]
+        in
+        Pine_kernel.concat
+            [ Pine_kernel.bit_and [ byte1, maskSingleByte ]
+            , Pine_kernel.bit_and [ byte2, maskSingleByte ]
+            , Pine_kernel.bit_and [ byte3, maskSingleByte ]
+            ]
+
+    else
+        -- 4-byte encoding for code points >= 0x10000
+        let
+            byte1 =
+                Pine_kernel.bit_or
+                    [ Pine_kernel.bit_and [ 0xF0, maskSingleByte ]
+                    , code // 262144
+                    ]
+
+            byte2 =
+                Pine_kernel.bit_or
+                    [ maskSingleByteMSB
+                    , Pine_kernel.bit_and [ 63, code // 4096 ]
+                    ]
+
+            byte3 =
+                Pine_kernel.bit_or
+                    [ maskSingleByteMSB
+                    , Pine_kernel.bit_and [ 63, code // 64 ]
+                    ]
+
+            byte4 =
+                Pine_kernel.bit_or
+                    [ maskSingleByteMSB
+                    , Pine_kernel.bit_and [ 63, code ]
+                    ]
+        in
+        Pine_kernel.concat
+            [ Pine_kernel.bit_and [ byte1, maskSingleByte ]
+            , Pine_kernel.bit_and [ byte2, maskSingleByte ]
+            , Pine_kernel.bit_and [ byte3, maskSingleByte ]
+            , Pine_kernel.bit_and [ byte4, maskSingleByte ]
+            ]
+
+
+getStringWidth : String -> Int
+getStringWidth (String charsBytes) =
+    Pine_kernel.length
+        (encodeCharsAsBlob charsBytes)
+
+
+maskSingleByte : Int
+maskSingleByte =
+    Pine_kernel.skip [ 1, 0xFF ]
+
+
+maskSingleByteMSB : Int
+maskSingleByteMSB =
+    Pine_kernel.skip [ 1, 0x80 ]
+
+
+emptyBlob : Int
+emptyBlob =
+    Pine_kernel.take [ 0, 0 ]
+
+
             in
             if Pine_kernel.equal [ e, Bytes.LE ] then
                 littleEndian
@@ -918,6 +1167,11 @@ andThen callback (Decoder decodeA) =
 module Json.Encode exposing (..)
 
 import Array
+import Char
+
+
+type String
+    = String Int
 
 
 type Value
@@ -967,74 +1221,388 @@ object =
 
 encode : Int -> Value -> String
 encode indent value =
+    String (Pine_kernel.concat (encodeUtf32ChunksWithoutIndent value))
+
+
+encodeUtf32ChunksWithoutIndent : Value -> List Int
+encodeUtf32ChunksWithoutIndent value =
     case value of
         NullValue ->
-            "null"
+            [ Pine_kernel.concat [ 'n', 'u', 'l', 'l' ] ]
 
-        BoolValue boolVal ->
-            if boolVal then
-                "true"
+        BoolValue True ->
+            [ Pine_kernel.concat [ 't', 'r', 'u', 'e' ] ]
 
-            else
-                "false"
+        BoolValue False ->
+            [ Pine_kernel.concat [ 'f', 'a', 'l', 's', 'e' ] ]
 
         IntValue intVal ->
-            String.fromInt intVal
+            String.toList (String.fromInt intVal)
 
-        StringValue stringVal ->
-            "\\"" ++ escapeString stringVal ++ "\\""
+        StringValue (String stringBytes) ->
+            [ '"'
+            , Pine_kernel.concat (encodeStringUtf32ChunksFromBytes 0 [] stringBytes)
+            , '"'
+            ]
 
         ArrayValue values ->
-            "[" ++ String.join "," (List.map (encode indent) values) ++ "]"
+            [ '['
+            , Pine_kernel.concat (encodeArrayItemsUtf32ChunksWithoutIndent 0 [] values)
+            , ']'
+            ]
 
         ObjectValue fields ->
-            "{" ++ String.join "," (List.map (encodeField indent) fields) ++ "}"
+            [ '{'
+            , Pine_kernel.concat (encodeFieldsUtf32ChunksWithoutIndent 0 [] fields)
+            , '}'
+            ]
 
-        FloatValue asString ->
-            asString
-
-
-encodeField : Int -> ( String, Value ) -> String
-encodeField indent ( key, value ) =
-    "\\"" ++ escapeString key ++ "\\":" ++ encode indent value
+        FloatValue (String utf32Bytes) ->
+            [ utf32Bytes ]
 
 
-escapeString : String -> String
-escapeString stringVal =
-    String.concat (List.map escapeChar (String.toList stringVal))
+encodeArrayItemsUtf32ChunksWithoutIndent : Int -> List Value -> List Int -> List Int
+encodeArrayItemsUtf32ChunksWithoutIndent itemIndex encodedChunks items =
+    if Pine_kernel.equal [ Pine_kernel.length items, itemIndex ] then
+        encodedChunks
+
+    else
+        let
+            nextItem =
+                Pine_kernel.head
+                    (Pine_kernel.take [ 1, Pine_kernel.skip [ itemIndex, items ] ])
+        in
+        encodeArrayItemsUtf32ChunksWithoutIndent
+            (Pine_kernel.int_add [ itemIndex, 1 ])
+            (Pine_kernel.concat
+                [ encodedChunks
+                , encodeUtf32ChunksWithoutIndent nextItem
+                , if Pine_kernel.equal [ Pine_kernel.length items, Pine_kernel.int_add [ itemIndex, 1 ] ] then
+                    []
+
+                  else
+                    [ ',' ]
+                ]
+            )
+            items
 
 
-escapeChar : Char -> String
-escapeChar char =
-    case char of
-        '\u{0008}' ->
-            "\\\\b"
+encodeFieldsUtf32ChunksWithoutIndent : Int -> List Int -> List ( String, Value ) -> List Int
+encodeFieldsUtf32ChunksWithoutIndent fieldIndex encodedChunks fields =
+    if Pine_kernel.equal [ Pine_kernel.length fields, fieldIndex ] then
+        encodedChunks
 
-        '\\t' ->
-            "\\\\t"
+    else
+        let
+            nextField =
+                Pine_kernel.head
+                    (Pine_kernel.take [ 1, Pine_kernel.skip [ fieldIndex, fields ] ])
+        in
+        encodeFieldsUtf32ChunksWithoutIndent
+            (Pine_kernel.int_add [ fieldIndex, 1 ])
+            (Pine_kernel.concat
+                [ encodedChunks
+                , encodeFieldUtf32ChunksWithoutIndent nextField
+                , if Pine_kernel.equal [ Pine_kernel.length fields, Pine_kernel.int_add [ fieldIndex, 1 ] ] then
+                    []
 
-        '\\n' ->
-            "\\\\n"
+                  else
+                    [ ',' ]
+                ]
+            )
+            fields
 
-        '\u{000C}' ->
-            "\\\\f"
 
-        '\u{000D}' ->
-            "\\\\r"
+encodeFieldUtf32ChunksWithoutIndent : ( String, Value ) -> List Int
+encodeFieldUtf32ChunksWithoutIndent ( String keyBytes, value ) =
+    [ '"'
+    , Pine_kernel.concat (encodeStringUtf32ChunksFromBytes 0 [] keyBytes)
+    , Pine_kernel.concat [ '"', ':' ]
+    , Pine_kernel.concat (encodeUtf32ChunksWithoutIndent value)
+    ]
 
-        '"' ->
-            "\\\\\\""
 
-        '\\\\' ->
-            "\\\\\\\\"
+encodeStringUtf32ChunksFromBytes : Int -> List Int -> Int -> List Int
+encodeStringUtf32ChunksFromBytes offset encodedChunks sourceBytes =
+    let
+        simpleEnd : Int
+        simpleEnd =
+            advanceUtf32OffsetForSimpleChars sourceBytes offset
 
-        _ ->
-            String.fromChar char
+        simpleLen : Int
+        simpleLen =
+            Pine_kernel.int_add [ simpleEnd, Pine_kernel.int_mul [ offset, -1 ] ]
+
+        simpleSlice =
+            Pine_kernel.take [ simpleLen, Pine_kernel.skip [ offset, sourceBytes ] ]
+
+        chunksWithSimple : List Int
+        chunksWithSimple =
+            if Pine_kernel.equal [ simpleLen, 0 ] then
+                encodedChunks
+
+            else
+                Pine_kernel.concat [ encodedChunks, [ simpleSlice ] ]
+
+        nextChar =
+            Pine_kernel.take [ 4, Pine_kernel.skip [ simpleEnd, sourceBytes ] ]
+    in
+    if Pine_kernel.equal [ Pine_kernel.length nextChar, 0 ] then
+        chunksWithSimple
+
+    else
+        case nextChar of
+            '\\u{0008}' ->
+                encodeStringUtf32ChunksFromBytes
+                    (Pine_kernel.int_add [ simpleEnd, 4 ])
+                    (Pine_kernel.concat [ chunksWithSimple, [ '\\\\', 'b' ] ])
+                    sourceBytes
+
+            '\\t' ->
+                encodeStringUtf32ChunksFromBytes
+                    (Pine_kernel.int_add [ simpleEnd, 4 ])
+                    (Pine_kernel.concat [ chunksWithSimple, [ '\\\\', '\\t' ] ])
+                    sourceBytes
+
+            '\\n' ->
+                encodeStringUtf32ChunksFromBytes
+                    (Pine_kernel.int_add [ simpleEnd, 4 ])
+                    (Pine_kernel.concat [ chunksWithSimple, [ '\\\\', 'n' ] ])
+                    sourceBytes
+
+            '\\u{000C}' ->
+                encodeStringUtf32ChunksFromBytes
+                    (Pine_kernel.int_add [ simpleEnd, 4 ])
+                    (Pine_kernel.concat [ chunksWithSimple, [ '\\\\', 'f' ] ])
+                    sourceBytes
+
+            '\\u{000D}' ->
+                encodeStringUtf32ChunksFromBytes
+                    (Pine_kernel.int_add [ simpleEnd, 4 ])
+                    (Pine_kernel.concat [ chunksWithSimple, [ '\\\\', 'r' ] ])
+                    sourceBytes
+
+            '"' ->
+                encodeStringUtf32ChunksFromBytes
+                    (Pine_kernel.int_add [ simpleEnd, 4 ])
+                    (Pine_kernel.concat [ chunksWithSimple, [ '\\\\', '"' ] ])
+                    sourceBytes
+
+            '\\\\' ->
+                encodeStringUtf32ChunksFromBytes
+                    (Pine_kernel.int_add [ simpleEnd, 4 ])
+                    (Pine_kernel.concat [ chunksWithSimple, [ '\\\\', '\\\\' ] ])
+                    sourceBytes
+
+            _ ->
+                let
+                    code : Int
+                    code =
+                        Char.toCode nextChar
+
+                    unicodeEscape : List Int
+                    unicodeEscape =
+                        if Pine_kernel.int_is_sorted_asc [ 0, code, 0xFFFF ] then
+                            Pine_kernel.concat
+                                [ [ '\\\\', 'u' ]
+                                , hex4 code
+                                ]
+
+                        else
+                            let
+                                codePrime =
+                                    Pine_kernel.int_add [ code, -0x00010000 ]
+
+                                hi10 =
+                                    Pine_kernel.bit_shift_right [ 10, codePrime ]
+
+                                lo10 =
+                                    Pine_kernel.bit_and [ 0x03FF, codePrime ]
+
+                                hiUnit =
+                                    Pine_kernel.int_add [ 0xD800, hi10 ]
+
+                                loUnit =
+                                    Pine_kernel.int_add [ 0xDC00, lo10 ]
+                            in
+                            Pine_kernel.concat
+                                [ [ '\\\\', 'u' ]
+                                , hex4 hiUnit
+                                , [ '\\\\', 'u' ]
+                                , hex4 loUnit
+                                ]
+                in
+                encodeStringUtf32ChunksFromBytes
+                    (Pine_kernel.int_add [ simpleEnd, 4 ])
+                    (Pine_kernel.concat [ chunksWithSimple, unicodeEscape ])
+                    sourceBytes
+
+
+{-| Advance the pointer up to the next char that escaping is needed for.
+This is an optimization to skip over simple characters quickly.
+It assumes that the input is valid UTF-32.
+-}
+advanceUtf32OffsetForSimpleChars : Int -> Int -> Int
+advanceUtf32OffsetForSimpleChars sourceBytes offset =
+    let
+        nextChar =
+            Pine_kernel.take
+                [ 4
+                , Pine_kernel.skip [ offset, sourceBytes ]
+                ]
+    in
+    if Pine_kernel.equal [ Pine_kernel.length nextChar, 0 ] then
+        offset
+
+    else
+        case nextChar of
+            '"' ->
+                offset
+
+            '\\\\' ->
+                offset
+
+            '\\u{0000}' ->
+                offset
+
+            '\\u{0001}' ->
+                offset
+
+            '\\u{0002}' ->
+                offset
+
+            '\\u{0003}' ->
+                offset
+
+            '\\u{0004}' ->
+                offset
+
+            '\\u{0005}' ->
+                offset
+
+            '\\u{0006}' ->
+                offset
+
+            '\\u{0007}' ->
+                offset
+
+            '\\u{0008}' ->
+                offset
+
+            '\\t' ->
+                offset
+
+            '\\n' ->
+                offset
+
+            '\\u{000B}' ->
+                offset
+
+            '\\u{000C}' ->
+                offset
+
+            '\\u{000D}' ->
+                offset
+
+            _ ->
+                advanceUtf32OffsetForSimpleChars sourceBytes (Pine_kernel.int_add [ offset, 4 ])
 
 
 float : Float -> Value
 float float =
     FloatValue (String.fromFloat float)
+
+
+hexDigitChar : Int -> Int
+hexDigitChar n =
+    case n of
+        0 ->
+            '0'
+
+        1 ->
+            '1'
+
+        2 ->
+            '2'
+
+        3 ->
+            '3'
+
+        4 ->
+            '4'
+
+        5 ->
+            '5'
+
+        6 ->
+            '6'
+
+        7 ->
+            '7'
+
+        8 ->
+            '8'
+
+        9 ->
+            '9'
+
+        10 ->
+            'A'
+
+        11 ->
+            'B'
+
+        12 ->
+            'C'
+
+        13 ->
+            'D'
+
+        14 ->
+            'E'
+
+        15 ->
+            'F'
+
+        _ ->
+            '?'
+
+
+hex4 : Int -> List Int
+hex4 n =
+    let
+        uintBytes =
+            Pine_kernel.skip [ 1, n ]
+
+        n3 =
+            Pine_kernel.bit_and
+                [ Pine_kernel.skip [ 1, 15 ]
+                , Pine_kernel.bit_shift_right [ 12, uintBytes ]
+                ]
+
+        n2 =
+            Pine_kernel.bit_and
+                [ Pine_kernel.skip [ 1, 15 ]
+                , Pine_kernel.bit_shift_right [ 8, uintBytes ]
+                ]
+
+        n1 =
+            Pine_kernel.bit_and
+                [ Pine_kernel.skip [ 1, 15 ]
+                , Pine_kernel.bit_shift_right [ 4, uintBytes ]
+                ]
+
+        n0 =
+            Pine_kernel.bit_and
+                [ Pine_kernel.skip [ 1, 15 ]
+                , uintBytes
+                ]
+    in
+    [ hexDigitChar n3
+    , hexDigitChar n2
+    , hexDigitChar n1
+    , hexDigitChar n0
+    ]
 
 """
     , """
@@ -1256,7 +1824,7 @@ index targetIndex decoder jsonValue =
                     Err
                         (Failure
                             ("Expecting an array with at least "
-                                ++ String.fromInt (targetIndex + 1)
+                                ++ String.fromInt (Pine_kernel.int_add [ targetIndex, 1 ])
                                 ++ " entries"
                             )
                             jsonValue
@@ -1688,64 +2256,64 @@ parseValue srcBytes offset0 =
             Pine_kernel.take [ 4, Pine_kernel.skip [ offset1, srcBytes ] ]
     in
     if Pine_kernel.equal [ Pine_kernel.length nextChar, 0 ] then
-            -- We ran out of input
-            ( Err "Unexpected end of input while parsing value", offset1 )
+        -- We ran out of input
+        ( Err "Unexpected end of input while parsing value", offset1 )
 
     else
         -- We have at least one character to work with
-            case nextChar of
-                'n' ->
-                    -- Attempt to parse `null`
-                    parseNull srcBytes offset1
+        case nextChar of
+            'n' ->
+                -- Attempt to parse `null`
+                parseNull srcBytes offset1
 
-                't' ->
-                    -- Attempt to parse `true`
-                    parseTrue srcBytes offset1
+            't' ->
+                -- Attempt to parse `true`
+                parseTrue srcBytes offset1
 
-                'f' ->
-                    -- Attempt to parse `false`
-                    parseFalse srcBytes offset1
+            'f' ->
+                -- Attempt to parse `false`
+                parseFalse srcBytes offset1
 
-                '"' ->
-                    -- Parse a JSON string (the leading quote is consumed here)
-                    case parseJsonStringLiteral srcBytes (offset1 + 4) of
-                        ( Ok str, offset2 ) ->
-                            ( Ok (StringValue str), offset2 )
+            '"' ->
+                -- Parse a JSON string (the leading quote is consumed here)
+                case parseJsonStringLiteral srcBytes (Pine_kernel.int_add [ offset1, 4 ]) of
+                    ( Ok str, offset2 ) ->
+                        ( Ok (StringValue str), offset2 )
 
-                        ( Err err, offset2 ) ->
-                            ( Err err, offset2 )
+                    ( Err err, offset2 ) ->
+                        ( Err err, offset2 )
 
-                '[' ->
-                    -- Parse an array (leading '[' is already consumed).
-                    case parseArray srcBytes (offset1 + 4) of
-                        ( Ok values, offset2 ) ->
-                            ( Ok (ArrayValue values), offset2 )
+            '[' ->
+                -- Parse an array (leading '[' is already consumed).
+                case parseArray srcBytes (Pine_kernel.int_add [ offset1, 4 ]) of
+                    ( Ok values, offset2 ) ->
+                        ( Ok (ArrayValue values), offset2 )
 
-                        ( Err err, offset2 ) ->
-                            ( Err err, offset2 )
+                    ( Err err, offset2 ) ->
+                        ( Err err, offset2 )
 
-                '{' ->
-                    -- Parse an object (leading '{' is already consumed).
-                    case parseObjectRec [] srcBytes (offset1 + 4) of
-                        ( Ok fields, offset2 ) ->
-                            ( Ok (ObjectValue fields), offset2 )
+            '{' ->
+                -- Parse an object (leading '{' is already consumed).
+                case parseObjectRec [] srcBytes (Pine_kernel.int_add [ offset1, 4 ]) of
+                    ( Ok fields, offset2 ) ->
+                        ( Ok (ObjectValue fields), offset2 )
 
-                        ( Err err, offset2 ) ->
-                            ( Err err, offset2 )
+                    ( Err err, offset2 ) ->
+                        ( Err err, offset2 )
 
-                '-' ->
-                    -- Could be a negative number
+            '-' ->
+                -- Could be a negative number
+                parseNumber srcBytes offset1
+
+            _ ->
+                if Char.isDigit nextChar then
+                    -- It’s some digit, so parse a (positive) number
                     parseNumber srcBytes offset1
 
-                _ ->
-                    if Char.isDigit nextChar then
-                        -- It’s some digit, so parse a (positive) number
-                        parseNumber srcBytes offset1
-
-                    else
-                        ( Err ("Unexpected character while parsing value: '" ++ String.fromChar nextChar ++ "'")
-                        , offset1
-                        )
+                else
+                    ( Err ("Unexpected character while parsing value: '" ++ String.fromChar nextChar ++ "'")
+                    , offset1
+                    )
 
 
 parseNull : Int -> Int -> ( Result String Value, Int )
@@ -1756,10 +2324,11 @@ parseNull srcBytes offset0 =
             Pine_kernel.take [ 16, Pine_kernel.skip [ offset0, srcBytes ] ]
     in
     if Pine_kernel.equal [ nextChars, Pine_kernel.concat [ 'n', 'u', 'l', 'l' ] ] then
-                ( Ok NullValue, offset0 + 16 )
+        ( Ok NullValue, Pine_kernel.int_add [ offset0, 16 ] )
 
     else
-            ( Err "Expecting 'null'", offset0 )
+        ( Err "Expecting 'null'", offset0 )
+
 
 parseTrue : Int -> Int -> ( Result String Value, Int )
 parseTrue srcBytes offset0 =
@@ -1769,10 +2338,10 @@ parseTrue srcBytes offset0 =
             Pine_kernel.take [ 16, Pine_kernel.skip [ offset0, srcBytes ] ]
     in
     if Pine_kernel.equal [ nextChars, Pine_kernel.concat [ 't', 'r', 'u', 'e' ] ] then
-        ( Ok (BoolValue True), offset0 + 16 )
+        ( Ok (BoolValue True), Pine_kernel.int_add [ offset0, 16 ] )
 
     else
-            ( Err "Expecting 'true'", offset0 )
+        ( Err "Expecting 'true'", offset0 )
 
 
 parseFalse : Int -> Int -> ( Result String Value, Int )
@@ -1783,10 +2352,10 @@ parseFalse srcBytes offset0 =
             Pine_kernel.take [ 20, Pine_kernel.skip [ offset0, srcBytes ] ]
     in
     if Pine_kernel.equal [ nextChars, Pine_kernel.concat [ 'f', 'a', 'l', 's', 'e' ] ] then
-        ( Ok (BoolValue False), offset0 + 20 )
+        ( Ok (BoolValue False), Pine_kernel.int_add [ offset0, 20 ] )
 
     else
-            ( Err "Expecting 'false'", offset0 )
+        ( Err "Expecting 'false'", offset0 )
 
 
 parseNumber : Int -> Int -> ( Result String Value, Int )
@@ -1871,11 +2440,11 @@ parseArray srcBytes offset0 =
 
     else if Pine_kernel.equal [ nextChar, ']' ] then
         -- If it's a ']', that means an empty array: "[]"
-        ( Ok [], offset1 + 4 )
+        ( Ok [], Pine_kernel.int_add [ offset1, 4 ] )
 
-    else 
+    else
         -- Otherwise, parse one or more items
-            parseArrayItems [] srcBytes offset1
+        parseArrayItems [] srcBytes offset1
 
 
 parseArrayItems : List Value -> Int -> Int -> ( Result String (List Value), Int )
@@ -1903,21 +2472,21 @@ parseArrayItems itemsBefore srcBytes offset0 =
                     Pine_kernel.concat [ itemsBefore, [ val ] ]
             in
             if Pine_kernel.equal [ Pine_kernel.length nextChar, 0 ] then
-                    -- We ran out unexpectedly, missing a ']' or another item
-                    ( Err "Unclosed array, expected ',' or ']'", offset1 )
+                -- We ran out unexpectedly, missing a ']' or another item
+                ( Err "Unclosed array, expected ',' or ']'", offset1 )
+
             else
+                case nextChar of
+                    ',' ->
+                        -- If we see a comma, skip it and parse the next item
+                        parseArrayItems items srcBytes (Pine_kernel.int_add [ offset1, 4 ])
 
-            case nextChar of
-                ',' ->
-                    -- If we see a comma, skip it and parse the next item
-                    parseArrayItems items srcBytes (offset1 + 4)
+                    ']' ->
+                        -- End of array
+                        ( Ok items, Pine_kernel.int_add [ offset1, 4 ] )
 
-                ']' ->
-                    -- End of array
-                    ( Ok items, offset1 + 4 )
-
-                _ ->
-                    ( Err ("Expecting ',' or ']', got '" ++ String.fromChar nextChar ++ "'"), offset1 )
+                    _ ->
+                        ( Err ("Expecting ',' or ']', got '" ++ String.fromChar nextChar ++ "'"), offset1 )
 
 
 parseObjectRec : List ( String, Value ) -> Int -> Int -> ( Result String (List ( String, Value )), Int )
@@ -1940,13 +2509,13 @@ parseObjectRec fieldsBefore srcBytes offset0 =
         case nextChar of
             -- If it's a '}', that means an empty object: "{}"
             '}' ->
-                ( Ok fieldsBefore, offset1 + 4 )
+                ( Ok fieldsBefore, Pine_kernel.int_add [ offset1, 4 ] )
 
             -- Otherwise, parse one or more key-value pairs
             '"' ->
                 let
                     ( keyResult, offsetAfterKey ) =
-                        parseJsonStringLiteral srcBytes (offset1 + 4)
+                        parseJsonStringLiteral srcBytes (Pine_kernel.int_add [ offset1, 4 ])
                 in
                 case keyResult of
                     Err msg ->
@@ -1968,7 +2537,7 @@ parseObjectRec fieldsBefore srcBytes offset0 =
                                 -- If we see a colon, skip it and parse the value
                                 let
                                     offset3 =
-                                        skipWhitespace srcBytes (offset2 + 4)
+                                        skipWhitespace srcBytes (Pine_kernel.int_add [ offset2, 4 ])
 
                                     ( valResult, offsetAfterVal ) =
                                         parseValue srcBytes offset3
@@ -1994,15 +2563,16 @@ parseObjectRec fieldsBefore srcBytes offset0 =
                                         if Pine_kernel.equal [ Pine_kernel.length nextChar3, 0 ] then
                                             -- We ran out of characters before finding a comma or closing brace
                                             ( Err "Unexpected end of input while reading JSON object", offset4 )
+
                                         else
                                             case nextChar3 of
                                                 ',' ->
                                                     -- If we see a comma, skip it and parse the next item
-                                                    parseObjectRec fields srcBytes (offset4 + 4)
+                                                    parseObjectRec fields srcBytes (Pine_kernel.int_add [ offset4, 4 ])
 
                                                 '}' ->
                                                     -- End of object
-                                                    ( Ok fields, offset4 + 4 )
+                                                    ( Ok fields, Pine_kernel.int_add [ offset4, 4 ] )
 
                                                 _ ->
                                                     ( Err ("Expecting ',' or '}', got '" ++ String.fromChar nextChar3 ++ "'"), offset4 )
@@ -2052,11 +2622,13 @@ parseJsonStringLiteral sourceBytes offset =
 parseJsonStringSegments : Int -> Int -> List Int -> ( Result String (List Int), Int )
 parseJsonStringSegments sourceBytes offset slicesSoFar =
     let
+        simpleSegmentEndOffset : Int
         simpleSegmentEndOffset =
             parseJsonStringSimpleChars sourceBytes offset
 
+        simpleSegmentSliceLength : Int
         simpleSegmentSliceLength =
-            simpleSegmentEndOffset - offset
+            Pine_kernel.int_add [ simpleSegmentEndOffset, Pine_kernel.int_mul [ offset, -1 ] ]
 
         simpleSegmentSlice =
             Pine_kernel.take
@@ -2071,7 +2643,7 @@ parseJsonStringSegments sourceBytes offset slicesSoFar =
                 ]
     in
     if Pine_kernel.equal [ nextChar, '"' ] then
-        ( Ok (Pine_kernel.concat [ slicesSoFar , [ simpleSegmentSlice ]])
+        ( Ok (Pine_kernel.concat [ slicesSoFar, [ simpleSegmentSlice ] ])
         , Pine_kernel.int_add [ simpleSegmentEndOffset, 4 ]
         )
 
@@ -2082,13 +2654,12 @@ parseJsonStringSegments sourceBytes offset slicesSoFar =
                 parseJsonStringSegments
                     sourceBytes
                     newOffset
-                    (Pine_kernel.concat [ slicesSoFar , [ simpleSegmentSlice, escapedChar ] ])
+                    (Pine_kernel.concat [ slicesSoFar, [ simpleSegmentSlice, escapedChar ] ])
 
             ( Err message, newOffset ) ->
                 ( Err message
                 , newOffset
                 )
-
 
     else
         ( Err "Unexpected end of input while reading JSON string", simpleSegmentEndOffset )
@@ -2131,49 +2702,49 @@ parseEscape sourceBytes offset =
         nextChar =
             Pine_kernel.take
                 [ 4
-                , Pine_kernel.skip [ offset + 4, sourceBytes ]
+                , Pine_kernel.skip [ Pine_kernel.int_add [ offset, 4 ], sourceBytes ]
                 ]
     in
     case nextChar of
         -- Standard JSON escapes
         'n' ->
             -- Append newline and continue
-            ( Ok '\\n', offset + 8 )
+            ( Ok '\\n', Pine_kernel.int_add [ offset, 8 ] )
 
         'r' ->
-            ( Ok '\\u{000D}', offset + 8 )
+            ( Ok '\\u{000D}', Pine_kernel.int_add [ offset, 8 ] )
 
         't' ->
-            ( Ok '\\t', offset + 8 )
+            ( Ok '\\t', Pine_kernel.int_add [ offset, 8 ] )
 
         '"' ->
-            ( Ok '\\"', offset + 8 )
+            ( Ok '\\"', Pine_kernel.int_add [ offset, 8 ] )
 
         '\\\\' ->
-            ( Ok '\\\\', offset + 8 )
+            ( Ok '\\\\', Pine_kernel.int_add [ offset, 8 ] )
 
         '/' ->
-            ( Ok '/', offset + 8 )
+            ( Ok '/', Pine_kernel.int_add [ offset, 8 ] )
 
         'b' ->
             -- Typically backspace is ASCII 8, but some folks map it differently.
             -- For now, let's do ASCII 8 (BS).
-            ( Ok (Char.fromCode 8), offset + 8 )
+            ( Ok (Char.fromCode 8), Pine_kernel.int_add [ offset, 8 ] )
 
         'f' ->
             -- Typically form feed is ASCII 12.
-            ( Ok (Char.fromCode 12), offset + 8 )
+            ( Ok (Char.fromCode 12), Pine_kernel.int_add [ offset, 8 ] )
 
         'u' ->
             -- JSON allows \\uXXXX (4 hex digits)
             parseUnicodeEscape
                 sourceBytes
-                (offset + 8)
+                (Pine_kernel.int_add [ offset, 8 ])
 
         -- Unrecognized escape
         _ ->
             ( Err ("Unrecognized escape sequence: " ++ String.fromChar nextChar)
-            , offset + 8
+            , Pine_kernel.int_add [ offset, 8 ]
             )
 
 
@@ -2201,7 +2772,7 @@ parseUnicodeEscape sourceBytes offset =
         followingTwoChars =
             Pine_kernel.take
                 [ 8
-                , Pine_kernel.skip [ offset + 16, sourceBytes ]
+                , Pine_kernel.skip [ Pine_kernel.int_add [ offset, 16 ], sourceBytes ]
                 ]
     in
     if Pine_kernel.equal [ offsetAfterHex, 16 ] then
@@ -2214,7 +2785,7 @@ parseUnicodeEscape sourceBytes offset =
                     fourHexChars2 =
                         Pine_kernel.take
                             [ 16
-                            , Pine_kernel.skip [ offset + 24, sourceBytes ]
+                            , Pine_kernel.skip [ Pine_kernel.int_add [ offset, 24 ], sourceBytes ]
                             ]
 
                     ( codeUnit2, offsetAfterHex2 ) =
@@ -2233,12 +2804,23 @@ parseUnicodeEscape sourceBytes offset =
                         -- Combine into a single code point
                         let
                             fullCodePoint =
-                                0x00010000
-                                    + ((hi - 0xD800) * 0x0400)
-                                    + (lo - 0xDC00)
+                                Pine_kernel.int_add
+                                    [ 0x00010000
+                                    , Pine_kernel.int_mul
+                                        [ Pine_kernel.int_add [ hi, -0xD800 ]
+                                        , 0x0400
+                                        ]
+                                    , lo
+                                    , -0xDC00
+                                    ]
                         in
                         ( Ok (Char.fromCode fullCodePoint)
-                        , offset + 16 + 8 + 16
+                        , Pine_kernel.int_add
+                            [ offset
+                            , 16
+                            , 8
+                            , 16
+                            ]
                         )
 
                     else
@@ -2247,27 +2829,39 @@ parseUnicodeEscape sourceBytes offset =
                         -- Option B: throw an error.
                         -- This example will just treat the high code as a normal char:
                         ( Ok (Char.fromCode hi)
-                        , offset + 16
+                        , Pine_kernel.int_add
+                            [ offset
+                            , 16
+                            ]
                         )
 
                 else
                     -- The next \\u did not have 4 valid hex digits
                     ( Err "Unexpected end of input in second \\\\u of a surrogate pair"
-                    , offset + 16 + 8 + 24
+                    , Pine_kernel.int_add
+                        [ offset
+                        , 16
+                        , 8
+                        , 24
+                        ]
                     )
 
             else
                 -- No second "\\u"—so decode `hi` as-is.
-                ( Ok (Char.fromCode hi), offset + 16 )
+                ( Ok (Char.fromCode hi)
+                , Pine_kernel.int_add [ offset, 16 ]
+                )
 
         else
             -- Not a high surrogate, just parse `\\uXXXX` as a single character
-            ( Ok (Char.fromCode hi), offset + 16 )
+            ( Ok (Char.fromCode hi)
+            , Pine_kernel.int_add [ offset, 16 ]
+            )
 
     else
         -- We did not get 4 valid hex digits
         ( Err "Unexpected end of input in \\\\u escape (need 4 hex digits)"
-        , offset + 6
+        , Pine_kernel.int_add [ offset, 6 ]
         )
 
 
@@ -2287,7 +2881,7 @@ parseInt srcBytes offset0 =
         in
         case unsignedResult of
             Ok unsignedVal ->
-                ( Ok -unsignedVal
+                ( Ok (Pine_kernel.int_mul [ -1, unsignedVal ])
                 , offset1
                 )
 
@@ -2305,34 +2899,34 @@ parseUnsignedInt : Int -> Int -> ( Result String Int, Int )
 parseUnsignedInt srcBytes offset0 =
     case Pine_kernel.take [ 4, Pine_kernel.skip [ offset0, srcBytes ] ] of
         '0' ->
-            ( Ok 0, offset0 + 4 )
+            ( Ok 0, Pine_kernel.int_add [ offset0, 4 ] )
 
         '1' ->
-            parseUnsignedIntRec 1 srcBytes (offset0 + 4)
+            parseUnsignedIntRec 1 srcBytes (Pine_kernel.int_add [ offset0, 4 ])
 
         '2' ->
-            parseUnsignedIntRec 2 srcBytes (offset0 + 4)
+            parseUnsignedIntRec 2 srcBytes (Pine_kernel.int_add [ offset0, 4 ])
 
         '3' ->
-            parseUnsignedIntRec 3 srcBytes (offset0 + 4)
+            parseUnsignedIntRec 3 srcBytes (Pine_kernel.int_add [ offset0, 4 ])
 
         '4' ->
-            parseUnsignedIntRec 4 srcBytes (offset0 + 4)
+            parseUnsignedIntRec 4 srcBytes (Pine_kernel.int_add [ offset0, 4 ])
 
         '5' ->
-            parseUnsignedIntRec 5 srcBytes (offset0 + 4)
+            parseUnsignedIntRec 5 srcBytes (Pine_kernel.int_add [ offset0, 4 ])
 
         '6' ->
-            parseUnsignedIntRec 6 srcBytes (offset0 + 4)
+            parseUnsignedIntRec 6 srcBytes (Pine_kernel.int_add [ offset0, 4 ])
 
         '7' ->
-            parseUnsignedIntRec 7 srcBytes (offset0 + 4)
+            parseUnsignedIntRec 7 srcBytes (Pine_kernel.int_add [ offset0, 4 ])
 
         '8' ->
-            parseUnsignedIntRec 8 srcBytes (offset0 + 4)
+            parseUnsignedIntRec 8 srcBytes (Pine_kernel.int_add [ offset0, 4 ])
 
         '9' ->
-            parseUnsignedIntRec 9 srcBytes (offset0 + 4)
+            parseUnsignedIntRec 9 srcBytes (Pine_kernel.int_add [ offset0, 4 ])
 
         _ ->
             ( Err "Expecting a digit", offset0 )
@@ -2342,34 +2936,64 @@ parseUnsignedIntRec : Int -> Int -> Int -> ( Result String Int, Int )
 parseUnsignedIntRec upper srcBytes offset0 =
     case Pine_kernel.take [ 4, Pine_kernel.skip [ offset0, srcBytes ] ] of
         '0' ->
-            parseUnsignedIntRec (upper * 10) srcBytes (offset0 + 4)
+            parseUnsignedIntRec
+                (Pine_kernel.int_mul [ upper, 10 ])
+                srcBytes
+                (Pine_kernel.int_add [ offset0, 4 ])
 
         '1' ->
-            parseUnsignedIntRec (upper * 10 + 1) srcBytes (offset0 + 4)
+            parseUnsignedIntRec
+                (Pine_kernel.int_add [ Pine_kernel.int_mul [ upper, 10 ], 1 ])
+                srcBytes
+                (Pine_kernel.int_add [ offset0, 4 ])
 
         '2' ->
-            parseUnsignedIntRec (upper * 10 + 2) srcBytes (offset0 + 4)
+            parseUnsignedIntRec
+                (Pine_kernel.int_add [ Pine_kernel.int_mul [ upper, 10 ], 2 ])
+                srcBytes
+                (Pine_kernel.int_add [ offset0, 4 ])
 
         '3' ->
-            parseUnsignedIntRec (upper * 10 + 3) srcBytes (offset0 + 4)
+            parseUnsignedIntRec
+                (Pine_kernel.int_add [ Pine_kernel.int_mul [ upper, 10 ], 3 ])
+                srcBytes
+                (Pine_kernel.int_add [ offset0, 4 ])
 
         '4' ->
-            parseUnsignedIntRec (upper * 10 + 4) srcBytes (offset0 + 4)
+            parseUnsignedIntRec
+                (Pine_kernel.int_add [ Pine_kernel.int_mul [ upper, 10 ], 4 ])
+                srcBytes
+                (Pine_kernel.int_add [ offset0, 4 ])
 
         '5' ->
-            parseUnsignedIntRec (upper * 10 + 5) srcBytes (offset0 + 4)
+            parseUnsignedIntRec
+                (Pine_kernel.int_add [ Pine_kernel.int_mul [ upper, 10 ], 5 ])
+                srcBytes
+                (Pine_kernel.int_add [ offset0, 4 ])
 
         '6' ->
-            parseUnsignedIntRec (upper * 10 + 6) srcBytes (offset0 + 4)
+            parseUnsignedIntRec
+                (Pine_kernel.int_add [ Pine_kernel.int_mul [ upper, 10 ], 6 ])
+                srcBytes
+                (Pine_kernel.int_add [ offset0, 4 ])
 
         '7' ->
-            parseUnsignedIntRec (upper * 10 + 7) srcBytes (offset0 + 4)
+            parseUnsignedIntRec
+                (Pine_kernel.int_add [ Pine_kernel.int_mul [ upper, 10 ], 7 ])
+                srcBytes
+                (Pine_kernel.int_add [ offset0, 4 ])
 
         '8' ->
-            parseUnsignedIntRec (upper * 10 + 8) srcBytes (offset0 + 4)
+            parseUnsignedIntRec
+                (Pine_kernel.int_add [ Pine_kernel.int_mul [ upper, 10 ], 8 ])
+                srcBytes
+                (Pine_kernel.int_add [ offset0, 4 ])
 
         '9' ->
-            parseUnsignedIntRec (upper * 10 + 9) srcBytes (offset0 + 4)
+            parseUnsignedIntRec
+                (Pine_kernel.int_add [ Pine_kernel.int_mul [ upper, 10 ], 9 ])
+                srcBytes
+                (Pine_kernel.int_add [ offset0, 4 ])
 
         _ ->
             ( Ok upper, offset0 )
@@ -2379,70 +3003,70 @@ convert1OrMoreHexadecimal : Int -> Int -> ( Int, Int )
 convert1OrMoreHexadecimal offset srcBytes =
     case Pine_kernel.take [ 4, Pine_kernel.skip [ offset, srcBytes ] ] of
         '0' ->
-            convert0OrMoreHexadecimal 0 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 0 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         '1' ->
-            convert0OrMoreHexadecimal 1 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 1 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         '2' ->
-            convert0OrMoreHexadecimal 2 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 2 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         '3' ->
-            convert0OrMoreHexadecimal 3 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 3 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         '4' ->
-            convert0OrMoreHexadecimal 4 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 4 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         '5' ->
-            convert0OrMoreHexadecimal 5 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 5 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         '6' ->
-            convert0OrMoreHexadecimal 6 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 6 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         '7' ->
-            convert0OrMoreHexadecimal 7 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 7 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         '8' ->
-            convert0OrMoreHexadecimal 8 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 8 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         '9' ->
-            convert0OrMoreHexadecimal 9 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 9 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         'a' ->
-            convert0OrMoreHexadecimal 10 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 10 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         'A' ->
-            convert0OrMoreHexadecimal 10 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 10 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         'b' ->
-            convert0OrMoreHexadecimal 11 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 11 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         'B' ->
-            convert0OrMoreHexadecimal 11 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 11 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         'c' ->
-            convert0OrMoreHexadecimal 12 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 12 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         'C' ->
-            convert0OrMoreHexadecimal 12 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 12 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         'd' ->
-            convert0OrMoreHexadecimal 13 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 13 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         'D' ->
-            convert0OrMoreHexadecimal 13 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 13 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         'e' ->
-            convert0OrMoreHexadecimal 14 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 14 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         'E' ->
-            convert0OrMoreHexadecimal 14 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 14 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         'f' ->
-            convert0OrMoreHexadecimal 15 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 15 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         'F' ->
-            convert0OrMoreHexadecimal 15 (offset + 4) srcBytes
+            convert0OrMoreHexadecimal 15 (Pine_kernel.int_add [ offset, 4 ]) srcBytes
 
         _ ->
             ( 0, -1 )
@@ -2461,70 +3085,136 @@ convert0OrMoreHexadecimal soFar offset srcBytes =
     else
         case nextChar of
             '0' ->
-                convert0OrMoreHexadecimal (soFar * 16) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_mul [ soFar, 16 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             '1' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 1) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 1 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             '2' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 2) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 2 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             '3' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 3) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 3 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             '4' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 4) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 4 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             '5' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 5) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 5 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             '6' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 6) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 6 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             '7' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 7) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 7 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             '8' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 8) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 8 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             '9' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 9) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 9 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             'a' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 10) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 10 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             'A' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 10) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 10 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             'b' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 11) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 11 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             'B' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 11) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 11 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             'c' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 12) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 12 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             'C' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 12) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 12 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             'd' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 13) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 13 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             'D' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 13) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 13 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             'e' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 14) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 14 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             'E' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 14) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 14 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             'f' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 15) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 15 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             'F' ->
-                convert0OrMoreHexadecimal (soFar * 16 + 15) (offset + 4) srcBytes
+                convert0OrMoreHexadecimal
+                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ soFar, 16 ], 15 ])
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    srcBytes
 
             _ ->
                 ( 0, -1 )
@@ -2541,16 +3231,16 @@ skipWhitespace strBytes offset =
     in
     case nextChar of
         ' ' ->
-            skipWhitespace strBytes (offset + 4)
+            skipWhitespace strBytes (Pine_kernel.int_add [ offset, 4 ])
 
         '\\t' ->
-            skipWhitespace strBytes (offset + 4)
+            skipWhitespace strBytes (Pine_kernel.int_add [ offset, 4 ])
 
         '\\n' ->
-            skipWhitespace strBytes (offset + 4)
+            skipWhitespace strBytes (Pine_kernel.int_add [ offset, 4 ])
 
         '\\u{000D}' ->
-            skipWhitespace strBytes (offset + 4)
+            skipWhitespace strBytes (Pine_kernel.int_add [ offset, 4 ])
 
         _ ->
             offset
@@ -2560,52 +3250,59 @@ skipWhitespace strBytes offset =
 module Elm.Kernel.Parser exposing (..)
 
 import Char
+import String
 
 
-consumeBase : Int -> Int -> List Char -> ( Int, Int )
-consumeBase base offset chars =
-    consumeBaseHelper base offset chars 0
+consumeBase : Int -> Int -> Int -> ( Int, Int )
+consumeBase base offset charsBytes =
+    consumeBaseHelper base offset charsBytes 0
 
 
-consumeBaseHelper : Int -> Int -> List Char -> Int -> ( Int, Int )
-consumeBaseHelper base offset chars total =
-    case Pine_kernel.skip [ offset, chars ] of
-        [] ->
+consumeBaseHelper : Int -> Int -> Int -> Int -> ( Int, Int )
+consumeBaseHelper base offset charsBytes total =
+    let
+        nextChar =
+            Pine_kernel.take [ 4, Pine_kernel.skip [ offset, charsBytes ] ]
+    in
+    if Pine_kernel.equal [ Pine_kernel.length nextChar, 0 ] then
+        ( offset, total )
+
+    else
+        let
+            code =
+                Char.toCode nextChar
+
+            digit : Int
+            digit =
+                Pine_kernel.int_add [ code, -48 ]
+
+            lastDigit : Int
+            lastDigit =
+                Pine_kernel.int_add [ base, -1 ]
+        in
+        if Pine_kernel.int_is_sorted_asc [ 0, digit, lastDigit ] then
+            consumeBaseHelper
+                base
+                (Pine_kernel.int_add [ offset, 4 ])
+                charsBytes
+                (Pine_kernel.int_add [ Pine_kernel.int_mul [ base, total ], digit ])
+
+        else
             ( offset, total )
 
-        nextChar :: _ ->
-            let
-                digit : Int
-                digit =
-                    Pine_kernel.int_add [ Char.toCode nextChar, -48 ]
 
-                lastDigit : Int
-                lastDigit =
-                    Pine_kernel.int_add [ base, -1 ]
-            in
-            if Pine_kernel.int_is_sorted_asc [ 0, digit, lastDigit ] then
-                consumeBaseHelper
-                    base
-                    (Pine_kernel.int_add [ offset, 1 ])
-                    chars
-                    (Pine_kernel.int_add [ Pine_kernel.int_mul [ base, total ], digit ])
-
-            else
-                ( offset, total )
+consumeBase16 : Int -> Int -> ( Int, Int )
+consumeBase16 offset charsBytes =
+    consumeBase16Helper offset charsBytes 0
 
 
-consumeBase16 : Int -> List Char -> ( Int, Int )
-consumeBase16 offset chars =
-    consumeBase16Helper offset chars 0
-
-
-consumeBase16Helper : Int -> List Char -> Int -> ( Int, Int )
-consumeBase16Helper offset chars total =
+consumeBase16Helper : Int -> Int -> Int -> ( Int, Int )
+consumeBase16Helper offset charsBytes total =
     let
         char =
-            Pine_kernel.head (Pine_kernel.skip [ offset, chars ])
+            Pine_kernel.take [ 4, Pine_kernel.skip [ offset, charsBytes ] ]
     in
-    if Pine_kernel.equal [ char, [] ] then
+    if Pine_kernel.equal [ Pine_kernel.length char, 0 ] then
         ( offset, total )
 
     else
@@ -2615,15 +3312,12 @@ consumeBase16Helper offset chars total =
 
             digit =
                 if Pine_kernel.int_is_sorted_asc [ 48, code, 57 ] then
-                    -- '0' to '9'
                     Just (Pine_kernel.int_add [ code, -48 ])
 
                 else if Pine_kernel.int_is_sorted_asc [ 65, code, 70 ] then
-                    -- 'A' to 'F'
                     Just (Pine_kernel.int_add [ code, -55 ])
 
                 else if Pine_kernel.int_is_sorted_asc [ 97, code, 102 ] then
-                    -- 'a' to 'f'
                     Just (Pine_kernel.int_add [ code, -87 ])
 
                 else
@@ -2632,26 +3326,26 @@ consumeBase16Helper offset chars total =
         case digit of
             Just d ->
                 consumeBase16Helper
-                    (Pine_kernel.int_add [ offset, 1 ])
-                    chars
+                    (Pine_kernel.int_add [ offset, 4 ])
+                    charsBytes
                     (Pine_kernel.int_add [ Pine_kernel.int_mul [ 16, total ], d ])
 
             Nothing ->
                 ( offset, total )
 
 
-chompBase10 : Int -> List Char -> Int
-chompBase10 offset chars =
-    chompBase10Helper offset chars
+chompBase10 : Int -> Int -> Int
+chompBase10 offset charsBytes =
+    chompBase10Helper offset charsBytes
 
 
-chompBase10Helper : Int -> List Char -> Int
-chompBase10Helper offset chars =
+chompBase10Helper : Int -> Int -> Int
+chompBase10Helper offset charsBytes =
     let
         char =
-            Pine_kernel.head (Pine_kernel.skip [ offset, chars ])
+            Pine_kernel.take [ 4, Pine_kernel.skip [ offset, charsBytes ] ]
     in
-    if Pine_kernel.equal [ char, [] ] then
+    if Pine_kernel.equal [ Pine_kernel.length char, 0 ] then
         offset
 
     else
@@ -2661,39 +3355,31 @@ chompBase10Helper offset chars =
         in
         if Pine_kernel.int_is_sorted_asc [ 48, code, 57 ] then
             chompBase10Helper
-                (Pine_kernel.int_add [ offset, 1 ])
-                chars
+                (Pine_kernel.int_add [ offset, 4 ])
+                charsBytes
 
         else
             offset
 
 
-isSubString : String -> Int -> Int -> Int -> List Char -> ( Int, Int, Int )
-isSubString smallString offset row col bigChars =
+isSubString : String -> Int -> Int -> Int -> Int -> ( Int, Int, Int )
+isSubString (String smallBytes) offset row col bigBytes =
     let
-        smallChars : List Char
-        smallChars =
-            String.toList smallString
-
-        expectedLength : Int
-        expectedLength =
-            Pine_kernel.length smallChars
-
-        sliceFromSourceChars : List Char
-        sliceFromSourceChars =
+        sliceFromSource : Int
+        sliceFromSource =
             Pine_kernel.take
-                [ expectedLength
-                , Pine_kernel.skip [ offset, bigChars ]
+                [ Pine_kernel.length smallBytes
+                , Pine_kernel.skip [ offset, bigBytes ]
                 ]
     in
-    if Pine_kernel.equal [ sliceFromSourceChars, smallChars ] then
+    if Pine_kernel.equal [ sliceFromSource, smallBytes ] then
         let
             ( newlineCount, colShift ) =
-                countOffsetsInString ( 0, 0, 0 ) ( smallChars, expectedLength )
+                countOffsetsInString ( 0, 0, 0 ) ( smallBytes, Pine_kernel.length smallBytes )
 
             newOffset : Int
             newOffset =
-                Pine_kernel.int_add [ offset, expectedLength ]
+                Pine_kernel.int_add [ offset, Pine_kernel.length smallBytes ]
 
             newRow : Int
             newRow =
@@ -2713,47 +3399,35 @@ isSubString smallString offset row col bigChars =
         ( -1, row, col )
 
 
-isSubChar : (Char -> Bool) -> Int -> List Char -> Int
-isSubChar predicate offset chars =
+isSubChar : (Char -> Bool) -> Int -> Int -> Int
+isSubChar predicate offset charsBytes =
     let
         nextChar =
-            Pine_kernel.head (Pine_kernel.skip [ offset, chars ])
+            Pine_kernel.take [ 4, Pine_kernel.skip [ offset, charsBytes ] ]
     in
-    if Pine_kernel.equal [ nextChar, [] ] then
+    if Pine_kernel.equal [ Pine_kernel.length nextChar, 0 ] then
         -1
 
     else if predicate nextChar then
         if Pine_kernel.equal [ nextChar, newlineChar ] then
-            -- Special code for newline
             -2
 
         else
-            Pine_kernel.int_add [ offset, 1 ]
+            Pine_kernel.int_add [ offset, 4 ]
 
     else
         -1
 
 
-findSubString : String -> Int -> Int -> Int -> List Char -> ( Int, Int, Int )
-findSubString smallString offset row col bigChars =
+findSubString : String -> Int -> Int -> Int -> Int -> ( Int, Int, Int )
+findSubString (String smallBytes) offset row col bigBytes =
     let
-        smallChars : List Char
-        smallChars =
-            String.toList smallString
-
         newOffset : Int
         newOffset =
-            indexOf smallChars bigChars offset
-
-        consumedLength : Int
-        consumedLength =
-            Pine_kernel.int_add
-                [ newOffset
-                , Pine_kernel.negate offset
-                ]
+            indexOf smallBytes bigBytes offset
 
         ( newlineCount, colShift ) =
-            countOffsetsInString ( offset, 0, 0 ) ( bigChars, newOffset )
+            countOffsetsInString ( offset, 0, 0 ) ( bigBytes, newOffset )
 
         newRow : Int
         newRow =
@@ -2770,105 +3444,107 @@ findSubString smallString offset row col bigChars =
     ( newOffset, newRow, newCol )
 
 
-indexOf : List Char -> List Char -> Int -> Int
-indexOf smallChars bigChars offset =
+indexOf : Int -> Int -> Int -> Int
+indexOf smallBytes bigBytes offset =
     let
         expectedLength : Int
         expectedLength =
-            Pine_kernel.length smallChars
+            Pine_kernel.length smallBytes
 
-        sliceFromSourceChars : List Char
-        sliceFromSourceChars =
+        sliceFromSource : Int
+        sliceFromSource =
             Pine_kernel.take
                 [ expectedLength
-                , Pine_kernel.skip [ offset, bigChars ]
+                , Pine_kernel.skip [ offset, bigBytes ]
                 ]
     in
-    if Pine_kernel.equal [ Pine_kernel.length sliceFromSourceChars, expectedLength ] then
-        if Pine_kernel.equal [ sliceFromSourceChars, smallChars ] then
+    if Pine_kernel.equal [ Pine_kernel.length sliceFromSource, expectedLength ] then
+        if Pine_kernel.equal [ sliceFromSource, smallBytes ] then
             offset
 
         else
-            indexOf smallChars bigChars (Pine_kernel.int_add [ offset, 1 ])
+            indexOf smallBytes bigBytes (Pine_kernel.int_add [ offset, 4 ])
 
     else
         -1
 
 
-chompWhileHelp : (Char -> Bool) -> ( Int, Int, Int ) -> List Char -> ( Int, Int, Int )
-chompWhileHelp isGood ( offset, row, col ) srcChars =
+chompWhileHelp : (Char -> Bool) -> ( Int, Int, Int ) -> Int -> ( Int, Int, Int )
+chompWhileHelp isGood ( offset, row, col ) srcBytes =
     let
         nextChar =
-            Pine_kernel.head (Pine_kernel.skip [ offset, srcChars ])
+            Pine_kernel.take [ 4, Pine_kernel.skip [ offset, srcBytes ] ]
     in
     if isGood nextChar then
         if Pine_kernel.equal [ nextChar, '\\n' ] then
-            -- matched a newline
             chompWhileHelp
                 isGood
-                ( Pine_kernel.int_add [ offset, 1 ]
+                ( Pine_kernel.int_add [ offset, 4 ]
                 , Pine_kernel.int_add [ row, 1 ]
                 , 1
                 )
-                srcChars
+                srcBytes
 
         else
-            -- normal match
             chompWhileHelp
                 isGood
-                ( Pine_kernel.int_add [ offset, 1 ]
+                ( Pine_kernel.int_add [ offset, 4 ]
                 , row
                 , Pine_kernel.int_add [ col, 1 ]
                 )
-                srcChars
+                srcBytes
 
     else
-        -- no match
         ( offset
         , row
         , col
         )
 
 
-countOffsetsInString : ( Int, Int, Int ) -> ( List Char, Int ) -> ( Int, Int )
-countOffsetsInString ( offset, newlines, col ) ( chars, end ) =
+countOffsetsInString : ( Int, Int, Int ) -> ( Int, Int ) -> ( Int, Int )
+countOffsetsInString ( offset, newlines, col ) ( charsBytes, end ) =
     let
         currentChar =
-            Pine_kernel.head
-                (Pine_kernel.skip [ offset, chars ])
+            Pine_kernel.take
+                [ 4
+                , Pine_kernel.skip [ offset, charsBytes ]
+                ]
 
         nextOffset =
-            Pine_kernel.int_add [ offset, 1 ]
+            Pine_kernel.int_add [ offset, 4 ]
     in
-    if Pine_kernel.equal [ currentChar, [] ] then
+    if Pine_kernel.equal [ Pine_kernel.length currentChar, 0 ] then
         ( newlines, col )
 
     else if Pine_kernel.int_is_sorted_asc [ end, offset ] then
         ( newlines, col )
 
-    else if Pine_kernel.equal [ currentChar, '\\n' ] then
+    else if Pine_kernel.equal [ currentChar, '
+' ] then
         countOffsetsInString
             ( nextOffset, Pine_kernel.int_add [ newlines, 1 ], 0 )
-            ( chars, end )
+            ( charsBytes, end )
 
     else
         countOffsetsInString
             ( nextOffset, newlines, Pine_kernel.int_add [ col, 1 ] )
-            ( chars, end )
+            ( charsBytes, end )
 
 
 newlineChar : Char
 newlineChar =
-    -- ASCII code for '\\n'
-    '\\n'
+    '
+'
 
 
-isAsciiCode : Int -> Int -> List Char -> Bool
-isAsciiCode code offset chars =
+isAsciiCode : Int -> Int -> Int -> Bool
+isAsciiCode code offset charsBytes =
     let
         nextChar =
-            Pine_kernel.head
-                (Pine_kernel.skip [ offset, chars ])
+            Pine_kernel.take
+                [ 4
+                , Pine_kernel.skip [ offset, charsBytes ]
+                ]
     in
     Pine_kernel.equal [ nextChar, Char.fromCode code ]
 
@@ -3013,7 +3689,9 @@ type Parser context problem value
 
 
 type String
-    = String (List Char.Char)
+    = String Int
+      -- We need another tag to prevent the compiler from assuming that the condition for tag 'String' is always true.
+    | AnyOtherKind_String
 
 
 type PStep context problem value
@@ -3022,7 +3700,7 @@ type PStep context problem value
 
 
 type State context
-    = PState (List Char) Int Int (List (Located context)) Int Int
+    = PState Int Int Int (List (Located context)) Int Int
 
 
 type alias Located context =
@@ -3041,16 +3719,11 @@ The only difference is that when it fails, it has much more precise information
 for each dead end.
 -}
 run : Parser c x a -> String -> Result (List (DeadEnd c x)) a
-run (Parser parse) string =
-    let
-        srcChars : List Char
-        srcChars =
-            String.toList string
-    in
+run (Parser parse) (String srcBytes) =
     case
         parse
             (PState
-                srcChars
+                srcBytes
                 0
                 1
                 []
@@ -3117,7 +3790,7 @@ type Bag c x
 
 
 fromState : State c -> x -> Bag c x
-fromState (PState srcChars offset indent context row col) x =
+fromState (PState srcBytes offset indent context row col) x =
     AddRight Empty (DeadEnd row col x context)
 
 
@@ -3399,11 +4072,11 @@ keyword (Token kwd expecting) =
     Parser
         (\\s ->
             let
-                (PState srcChars sOffset sIndent sContext sRow sCol) =
+                (PState srcBytes sOffset sIndent sContext sRow sCol) =
                     s
 
                 ( newOffset, newRow, newCol ) =
-                    Elm.Kernel.Parser.isSubString kwd sOffset sRow sCol srcChars
+                    Elm.Kernel.Parser.isSubString kwd sOffset sRow sCol srcBytes
             in
             if Pine_kernel.equal [ newOffset, -1 ] then
                 Bad False (fromState s expecting)
@@ -3416,7 +4089,7 @@ keyword (Token kwd expecting) =
                             Char.isAlphaNum c || Pine_kernel.equal [ c, '_' ]
                         )
                         newOffset
-                        srcChars
+                        srcBytes
                     ]
             then
                 Bad False (fromState s expecting)
@@ -3425,7 +4098,7 @@ keyword (Token kwd expecting) =
                 Good progress
                     ()
                     (PState
-                        srcChars
+                        srcBytes
                         newOffset
                         sIndent
                         sContext
@@ -3478,11 +4151,11 @@ token (Token str expecting) =
     Parser
         (\\s ->
             let
-                (PState srcChars sOffset sIndent sContext sRow sCol) =
+                (PState srcBytes sOffset sIndent sContext sRow sCol) =
                     s
 
                 ( newOffset, newRow, newCol ) =
-                    Elm.Kernel.Parser.isSubString str sOffset sRow sCol srcChars
+                    Elm.Kernel.Parser.isSubString str sOffset sRow sCol srcBytes
             in
             if Pine_kernel.equal [ newOffset, -1 ] then
                 Bad False (fromState s expecting)
@@ -3491,7 +4164,7 @@ token (Token str expecting) =
                 Good progress
                     ()
                     (PState
-                        srcChars
+                        srcBytes
                         newOffset
                         sIndent
                         sContext
@@ -3593,48 +4266,48 @@ number c =
     Parser
         (\\s ->
             let
-                (PState srcChars sOffset sIndent sContext sRow sCol) =
+                (PState srcBytes sOffset sIndent sContext sRow sCol) =
                     s
 
                 firstChar =
-                    Pine_kernel.head (Pine_kernel.skip [ sOffset, srcChars ])
+                    Pine_kernel.take [ 4, Pine_kernel.skip [ sOffset, srcBytes ] ]
             in
             if Pine_kernel.equal [ firstChar, '0' ] then
                 let
                     zeroOffset =
-                        Pine_kernel.int_add [ sOffset, 1 ]
+                        Pine_kernel.int_add [ sOffset, 4 ]
 
                     secondChar =
-                        Pine_kernel.head (Pine_kernel.skip [ zeroOffset, srcChars ])
+                        Pine_kernel.take [ 4, Pine_kernel.skip [ zeroOffset, srcBytes ] ]
 
                     baseOffset =
-                        Pine_kernel.int_add [ zeroOffset, 1 ]
+                        Pine_kernel.int_add [ zeroOffset, 4 ]
                 in
                 if Pine_kernel.equal [ secondChar, 'x' ] then
-                    finalizeInt c.invalid c.hex baseOffset (consumeBase16 baseOffset srcChars) s
+                    finalizeInt c.invalid c.hex baseOffset (consumeBase16 baseOffset srcBytes) s
 
                 else if Pine_kernel.equal [ secondChar, 'o' ] then
-                    finalizeInt c.invalid c.octal baseOffset (consumeBase 8 baseOffset srcChars) s
+                    finalizeInt c.invalid c.octal baseOffset (consumeBase 8 baseOffset srcBytes) s
 
                 else if Pine_kernel.equal [ secondChar, 'b' ] then
-                    finalizeInt c.invalid c.binary baseOffset (consumeBase 2 baseOffset srcChars) s
+                    finalizeInt c.invalid c.binary baseOffset (consumeBase 2 baseOffset srcBytes) s
 
                 else
                     finalizeFloat c.invalid c.expecting c.int c.float ( zeroOffset, 0 ) s
 
             else
-                finalizeFloat c.invalid c.expecting c.int c.float (consumeBase 10 sOffset srcChars) s
+                finalizeFloat c.invalid c.expecting c.int c.float (consumeBase 10 sOffset srcBytes) s
         )
 
 
-consumeBase : Int -> Int -> List Char -> ( Int, Int )
-consumeBase base offset string =
-    Elm.Kernel.Parser.consumeBase base offset string
+consumeBase : Int -> Int -> Int -> ( Int, Int )
+consumeBase base offset stringBytes =
+    Elm.Kernel.Parser.consumeBase base offset stringBytes
 
 
-consumeBase16 : Int -> List Char -> ( Int, Int )
-consumeBase16 offset string =
-    Elm.Kernel.Parser.consumeBase16 offset string
+consumeBase16 : Int -> Int -> ( Int, Int )
+consumeBase16 offset stringBytes =
+    Elm.Kernel.Parser.consumeBase16 offset stringBytes
 
 
 finalizeInt : x -> Result x (Int -> a) -> Int -> ( Int, Int ) -> State c -> PStep c x a
@@ -3645,7 +4318,7 @@ finalizeInt invalid handler startOffset ( endOffset, n ) s =
 
         Ok toValue ->
             let
-                (PState srcChars sOffset sIndent sContext sRow sCol) =
+                (PState srcBytes sOffset sIndent sContext sRow sCol) =
                     s
             in
             if Pine_kernel.equal [ startOffset, endOffset ] then
@@ -3660,27 +4333,42 @@ finalizeInt invalid handler startOffset ( endOffset, n ) s =
 
 
 bumpOffset : Int -> State c -> State c
-bumpOffset newOffset (PState srcChars offset indent context row col) =
+bumpOffset newOffset (PState srcBytes offset indent context row col) =
+    let
+        bytesDelta : Int
+        bytesDelta =
+            Pine_kernel.int_add [ newOffset, Pine_kernel.negate offset ]
+
+        charsDelta : Int
+        charsDelta =
+            Pine_kernel.concat
+                [ Pine_kernel.take [ 1, 0 ]
+                , Pine_kernel.bit_shift_right
+                    [ 2
+                    , Pine_kernel.skip [ 1, bytesDelta ]
+                    ]
+                ]
+    in
     PState
-        srcChars
+        srcBytes
         newOffset
         indent
         context
         row
-        (Pine_kernel.int_add [ col, newOffset, Pine_kernel.negate offset ])
+        (Pine_kernel.int_add [ col, charsDelta ])
 
 
 finalizeFloat : x -> x -> Result x (Int -> a) -> Result x (Float -> a) -> ( Int, Int ) -> State c -> PStep c x a
 finalizeFloat invalid expecting intSettings floatSettings intPair s =
     let
-        (PState srcChars sOffset sIndent sContext sRow sCol) =
+        (PState srcBytes sOffset sIndent sContext sRow sCol) =
             s
 
         ( intOffset, _ ) =
             intPair
 
         floatOffset =
-            consumeDotAndExp intOffset srcChars
+            consumeDotAndExp intOffset srcBytes
     in
     if Pine_kernel.int_is_sorted_asc [ 0, floatOffset ] then
         if Pine_kernel.equal [ sOffset, floatOffset ] then
@@ -3700,17 +4388,14 @@ finalizeFloat invalid expecting intSettings floatSettings intPair s =
                         sliceLength =
                             Pine_kernel.int_add [ floatOffset, Pine_kernel.negate sOffset ]
 
-                        sliceChars : List Char
-                        sliceChars =
+                        sliceBytes : Int
+                        sliceBytes =
                             Pine_kernel.take
                                 [ sliceLength
-                                , Pine_kernel.skip
-                                    [ sOffset
-                                    , srcChars
-                                    ]
+                                , Pine_kernel.skip [ sOffset, srcBytes ]
                                 ]
                     in
-                    case String.toFloat (String.fromList sliceChars) of
+                    case String.toFloat (String.String sliceBytes) of
                         Nothing ->
                             Bad True (fromState s invalid)
 
@@ -3721,7 +4406,18 @@ finalizeFloat invalid expecting intSettings floatSettings intPair s =
         Bad True
             (fromInfo
                 sRow
-                (Pine_kernel.int_add [ sCol, Pine_kernel.negate (Pine_kernel.int_add [ floatOffset, sOffset ]) ])
+                (let
+                    tempBytes =
+                        Pine_kernel.int_add [ floatOffset, sOffset ]
+
+                    tempChars =
+                        Pine_kernel.concat
+                            [ Pine_kernel.take [ 1, 0 ]
+                            , Pine_kernel.bit_shift_right [ 2, Pine_kernel.skip [ 1, tempBytes ] ]
+                            ]
+                 in
+                 Pine_kernel.int_add [ sCol, Pine_kernel.negate tempChars ]
+                )
                 invalid
                 sContext
             )
@@ -3733,18 +4429,18 @@ finalizeFloat invalid expecting intSettings floatSettings intPair s =
 --
 
 
-consumeDotAndExp : Int -> List Char -> Int
-consumeDotAndExp offset chars =
-    if Pine_kernel.equal [ Pine_kernel.head (Pine_kernel.skip [ offset, chars ]), '.' ] then
+consumeDotAndExp : Int -> Int -> Int
+consumeDotAndExp offset charsBytes =
+    if Pine_kernel.equal [ Pine_kernel.take [ 4, Pine_kernel.skip [ offset, charsBytes ] ], '.' ] then
         consumeExp
             (Elm.Kernel.Parser.chompBase10
-                (Pine_kernel.int_add [ offset, 1 ])
-                chars
+                (Pine_kernel.int_add [ offset, 4 ])
+                charsBytes
             )
-            chars
+            charsBytes
 
     else
-        consumeExp offset chars
+        consumeExp offset charsBytes
 
 
 
@@ -3753,34 +4449,32 @@ consumeDotAndExp offset chars =
 --
 
 
-consumeExp : Int -> List Char -> Int
-consumeExp offset chars =
+consumeExp : Int -> Int -> Int
+consumeExp offset charsBytes =
     let
         nextChar =
-            Pine_kernel.head
-                (Pine_kernel.skip [ offset, chars ])
+            Pine_kernel.take [ 4, Pine_kernel.skip [ offset, charsBytes ] ]
     in
     if Pine_kernel.equal [ nextChar, 'e' ] || Pine_kernel.equal [ nextChar, 'E' ] then
         let
             eOffset : Int
             eOffset =
-                Pine_kernel.int_add [ offset, 1 ]
+                Pine_kernel.int_add [ offset, 4 ]
 
             charAfterE =
-                Pine_kernel.head
-                    (Pine_kernel.skip [ eOffset, chars ])
+                Pine_kernel.take [ 4, Pine_kernel.skip [ eOffset, charsBytes ] ]
 
             expOffset : Int
             expOffset =
                 if Pine_kernel.equal [ charAfterE, '+' ] || Pine_kernel.equal [ charAfterE, '-' ] then
-                    Pine_kernel.int_add [ eOffset, 1 ]
+                    Pine_kernel.int_add [ eOffset, 4 ]
 
                 else
                     eOffset
 
             newOffset : Int
             newOffset =
-                Elm.Kernel.Parser.chompBase10 expOffset chars
+                Elm.Kernel.Parser.chompBase10 expOffset charsBytes
         in
         if Pine_kernel.equal [ expOffset, newOffset ] then
             Pine_kernel.negate newOffset
@@ -3804,10 +4498,10 @@ end x =
     Parser
         (\\s ->
             let
-                (PState srcChars sOffset sIndent sContext sRow sCol) =
+                (PState srcBytes sOffset sIndent sContext sRow sCol) =
                     s
             in
-            if Pine_kernel.equal [ Pine_kernel.length srcChars, sOffset ] then
+            if Pine_kernel.equal [ Pine_kernel.length srcBytes, sOffset ] then
                 Good False () s
 
             else
@@ -3838,7 +4532,7 @@ mapChompedString func (Parser parse) =
 
                 Good p a s1 ->
                     let
-                        (PState srcChars sOffset sIndent sContext sRow sCol) =
+                        (PState srcBytes sOffset sIndent sContext sRow sCol) =
                             s0
 
                         (PState _ s1Offset _ _ _ _) =
@@ -3846,22 +4540,16 @@ mapChompedString func (Parser parse) =
 
                         sliceLength : Int
                         sliceLength =
-                            Pine_kernel.int_add
-                                [ s1Offset
-                                , Pine_kernel.negate sOffset
-                                ]
+                            Pine_kernel.int_add [ s1Offset, Pine_kernel.negate sOffset ]
 
-                        sliceChars : List Char
-                        sliceChars =
+                        sliceBytes : Int
+                        sliceBytes =
                             Pine_kernel.take
                                 [ sliceLength
-                                , Pine_kernel.skip
-                                    [ sOffset
-                                    , srcChars
-                                    ]
+                                , Pine_kernel.skip [ sOffset, srcBytes ]
                                 ]
                     in
-                    Good p (func (String.fromList sliceChars) a) s1
+                    Good p (func (String sliceBytes) a) s1
         )
 
 
@@ -3877,11 +4565,11 @@ chompIf isGood expecting =
     Parser
         (\\s ->
             let
-                (PState srcChars sOffset sIndent sContext sRow sCol) =
+                (PState srcBytes sOffset sIndent sContext sRow sCol) =
                     s
 
                 newOffset =
-                    isSubChar isGood sOffset srcChars
+                    isSubChar isGood sOffset srcBytes
             in
             -- not found
             if Pine_kernel.equal [ newOffset, -1 ] then
@@ -3891,27 +4579,13 @@ chompIf isGood expecting =
             else if Pine_kernel.equal [ newOffset, -2 ] then
                 Good True
                     ()
-                    (PState
-                        srcChars
-                        (Pine_kernel.int_add [ sOffset, 1 ])
-                        sIndent
-                        sContext
-                        (Pine_kernel.int_add [ sRow, 1 ])
-                        1
-                    )
+                    (PState srcBytes (Pine_kernel.int_add [ sOffset, 4 ]) sIndent sContext (Pine_kernel.int_add [ sRow, 1 ]) 1)
                 -- found
 
             else
                 Good True
                     ()
-                    (PState
-                        srcChars
-                        newOffset
-                        sIndent
-                        sContext
-                        sRow
-                        (Pine_kernel.int_add [ sCol, 1 ])
-                    )
+                    (PState srcBytes newOffset sIndent sContext sRow (Pine_kernel.int_add [ sCol, 1 ]))
         )
 
 
@@ -3926,28 +4600,21 @@ chompWhile isGood =
     Parser
         (\\s ->
             let
-                (PState srcChars sOffset sIndent sContext sRow sCol) =
+                (PState srcBytes sOffset sIndent sContext sRow sCol) =
                     s
 
                 ( newOffset, newRow, newCol ) =
                     Elm.Kernel.Parser.chompWhileHelp
                         isGood
                         ( sOffset, sRow, sCol )
-                        srcChars
+                        srcBytes
             in
             Good
                 (Pine_kernel.negate
                     (Pine_kernel.int_is_sorted_asc [ newOffset, sOffset ])
                 )
                 ()
-                (PState
-                    srcChars
-                    newOffset
-                    sIndent
-                    sContext
-                    newRow
-                    newCol
-                )
+                (PState srcBytes newOffset sIndent sContext newRow newCol)
         )
 
 
@@ -3963,11 +4630,11 @@ chompUntil (Token str expecting) =
     Parser
         (\\s ->
             let
-                (PState srcChars sOffset sIndent sContext sRow sCol) =
+                (PState srcBytes sOffset sIndent sContext sRow sCol) =
                     s
 
                 ( newOffset, newRow, newCol ) =
-                    Elm.Kernel.Parser.findSubString str sOffset sRow sCol srcChars
+                    Elm.Kernel.Parser.findSubString str sOffset sRow sCol srcBytes
             in
             if Pine_kernel.equal [ newOffset, -1 ] then
                 Bad False (fromInfo newRow newCol expecting sContext)
@@ -3978,14 +4645,7 @@ chompUntil (Token str expecting) =
                         (Pine_kernel.int_is_sorted_asc [ newOffset, sOffset ])
                     )
                     ()
-                    (PState
-                        srcChars
-                        newOffset
-                        sIndent
-                        sContext
-                        newRow
-                        newCol
-                    )
+                    (PState srcBytes newOffset sIndent sContext newRow newCol)
         )
 
 
@@ -3996,11 +4656,11 @@ chompUntilEndOr str =
     Parser
         (\\s ->
             let
-                (PState srcChars sOffset sIndent sContext sRow sCol) =
+                (PState srcBytes sOffset sIndent sContext sRow sCol) =
                     s
 
                 ( newOffset, newRow, newCol ) =
-                    Elm.Kernel.Parser.findSubString str sOffset sRow sCol srcChars
+                    Elm.Kernel.Parser.findSubString str sOffset sRow sCol srcBytes
 
                 adjustedOffset : Int
                 adjustedOffset =
@@ -4008,18 +4668,11 @@ chompUntilEndOr str =
                         newOffset
 
                     else
-                        Pine_kernel.length srcChars
+                        Pine_kernel.length srcBytes
             in
             Good (Pine_kernel.negate (Pine_kernel.int_is_sorted_asc [ adjustedOffset, sOffset ]))
                 ()
-                (PState
-                    srcChars
-                    adjustedOffset
-                    sIndent
-                    sContext
-                    newRow
-                    newCol
-                )
+                (PState srcBytes adjustedOffset sIndent sContext newRow newCol)
         )
 
 
@@ -4072,7 +4725,7 @@ inContext context (Parser parse) =
     Parser
         (\\s0 ->
             let
-                (PState srcChars offset indent sContext row col) =
+                (PState srcBytes offset indent sContext row col) =
                     s0
             in
             case parse (changeContext (Located row col context :: sContext) s0) of
@@ -4085,8 +4738,8 @@ inContext context (Parser parse) =
 
 
 changeContext : List (Located c) -> State c -> State c
-changeContext newContext (PState srcChars offset indent context row col) =
-    PState srcChars offset indent newContext row col
+changeContext newContext (PState srcBytes offset indent context row col) =
+    PState srcBytes offset indent newContext row col
 
 
 
@@ -4097,7 +4750,14 @@ changeContext newContext (PState srcChars offset indent context row col) =
 -}
 getIndent : Parser c x Int
 getIndent =
-    Parser (\\s -> Good False s.indent s)
+    Parser
+        (\\s ->
+            let
+                (PState _ _ indent _ _ _) =
+                    s
+            in
+            Good False indent s
+        )
 
 
 {-| Just like [`Parser.withIndent`](Parser#withIndent)
@@ -4107,7 +4767,7 @@ withIndent newIndent (Parser parse) =
     Parser
         (\\s0 ->
             let
-                (PState srcChars offset s0Indent context row col) =
+                (PState srcBytes offset s0Indent context row col) =
                     s0
             in
             case parse (changeIndent newIndent s0) of
@@ -4120,8 +4780,8 @@ withIndent newIndent (Parser parse) =
 
 
 changeIndent : Int -> State c -> State c
-changeIndent newIndent (PState srcChars offset indent context row col) =
-    PState srcChars offset newIndent context row col
+changeIndent newIndent (PState srcBytes offset indent context row col) =
+    PState srcBytes offset newIndent context row col
 
 
 
@@ -4135,7 +4795,7 @@ getPosition =
     Parser
         (\\s ->
             let
-                (PState srcChars offset indent context row col) =
+                (PState srcBytes offset indent context row col) =
                     s
             in
             Good False ( row, col ) s
@@ -4149,7 +4809,7 @@ getRow =
     Parser
         (\\s ->
             let
-                (PState srcChars offset indent context row col) =
+                (PState srcBytes offset indent context row col) =
                     s
             in
             Good False row s
@@ -4163,7 +4823,7 @@ getCol =
     Parser
         (\\s ->
             let
-                (PState srcChars offset indent context row col) =
+                (PState srcBytes offset indent context row col) =
                     s
             in
             Good False col s
@@ -4177,7 +4837,7 @@ getOffset =
     Parser
         (\\s ->
             let
-                (PState srcChars offset indent context row col) =
+                (PState srcBytes offset indent context row col) =
                     s
             in
             Good False offset s
@@ -4191,10 +4851,10 @@ getSource =
     Parser
         (\\s ->
             let
-                (PState srcChars offset indent context row col) =
+                (PState srcBytes offset indent context row col) =
                     s
             in
-            Good False (String.fromList srcChars) s
+            Good False (String srcBytes) s
         )
 
 
@@ -4214,7 +4874,7 @@ The `newOffset` value can be a few different things:
     words wide.
 
 -}
-isSubChar : (Char -> Bool) -> Int -> List Char -> Int
+isSubChar : (Char -> Bool) -> Int -> Int -> Int
 isSubChar =
     Elm.Kernel.Parser.isSubChar
 
@@ -4237,18 +4897,20 @@ variable i =
     Parser
         (\\s ->
             let
-                (PState srcChars sOffset indent context row col) =
+                (PState srcBytes sOffset indent context row col) =
                     s
 
                 firstChar =
-                    Pine_kernel.head
-                        (Pine_kernel.skip [ sOffset, srcChars ])
+                    Pine_kernel.take
+                        [ 4
+                        , Pine_kernel.skip [ sOffset, srcBytes ]
+                        ]
             in
             {-
                First check if we have reached the end of the source string, to account for the possibility of
                a predicate for i.start crashing when given an empty list.
             -}
-            if Pine_kernel.equal [ firstChar, [] ] then
+            if Pine_kernel.equal [ Pine_kernel.length firstChar, 0 ] then
                 Bad False (fromState s i.expecting)
 
             else if i.start firstChar then
@@ -4257,20 +4919,20 @@ variable i =
                         if Pine_kernel.equal [ firstChar, '\\n' ] then
                             varHelp
                                 i.inner
-                                (Pine_kernel.int_add [ sOffset, 1 ])
+                                (Pine_kernel.int_add [ sOffset, 4 ])
                                 (Pine_kernel.int_add [ row, 1 ])
                                 1
-                                srcChars
+                                srcBytes
                                 indent
                                 context
 
                         else
                             varHelp
                                 i.inner
-                                (Pine_kernel.int_add [ sOffset, 1 ])
+                                (Pine_kernel.int_add [ sOffset, 4 ])
                                 row
                                 (Pine_kernel.int_add [ col, 1 ])
-                                srcChars
+                                srcBytes
                                 indent
                                 context
 
@@ -4284,16 +4946,16 @@ variable i =
                             , Pine_kernel.negate sOffset
                             ]
 
-                    nameChars : List Char
-                    nameChars =
+                    nameBytes : Int
+                    nameBytes =
                         Pine_kernel.take
                             [ sliceLength
-                            , Pine_kernel.skip [ sOffset, srcChars ]
+                            , Pine_kernel.skip [ sOffset, srcBytes ]
                             ]
 
                     name : String
                     name =
-                        String.fromList nameChars
+                        String nameBytes
                 in
                 if Set.member name i.reserved then
                     Bad False (fromState s i.expecting)
@@ -4306,40 +4968,13 @@ variable i =
         )
 
 
-varHelp : (Char -> Bool) -> Int -> Int -> Int -> List Char -> Int -> List (Located c) -> State c
-varHelp isGood offset row col srcChars indent context =
+varHelp : (Char -> Bool) -> Int -> Int -> Int -> Int -> Int -> List (Located c) -> State c
+varHelp isGood offset row col srcBytes indent context =
     let
-        newOffset =
-            isSubChar isGood offset srcChars
+        ( newOffset, newRow, newCol ) =
+            Elm.Kernel.Parser.chompWhileHelp isGood ( offset, row, col ) srcBytes
     in
-    if Pine_kernel.equal [ newOffset, -1 ] then
-        PState
-            srcChars
-            offset
-            indent
-            context
-            row
-            col
-
-    else if Pine_kernel.equal [ newOffset, -2 ] then
-        varHelp
-            isGood
-            (Pine_kernel.int_add [ offset, 1 ])
-            (Pine_kernel.int_add [ row, 1 ])
-            1
-            srcChars
-            indent
-            context
-
-    else
-        varHelp
-            isGood
-            newOffset
-            row
-            (Pine_kernel.int_add [ col, 1 ])
-            srcChars
-            indent
-            context
+    PState srcBytes newOffset indent context newRow newCol
 
 
 
@@ -4538,15 +5173,15 @@ nestableComment : Token x -> Token x -> Parser c x ()
 nestableComment ((Token (String openChars) oX) as open) ((Token (String closeChars) cX) as close) =
     let
         openChar =
-            Pine_kernel.head openChars
+            Pine_kernel.take [ 4, openChars ]
 
         closeChar =
-            Pine_kernel.head closeChars
+            Pine_kernel.take [ 4, closeChars ]
     in
-    if Pine_kernel.equal [ openChar, [] ] then
+    if Pine_kernel.equal [ Pine_kernel.length openChars, 0 ] then
         problem oX
 
-    else if Pine_kernel.equal [ closeChar, [] ] then
+    else if Pine_kernel.equal [ Pine_kernel.length closeChars, 0 ] then
         problem cX
 
     else
@@ -4906,8 +5541,8 @@ chompUntilEndOr =
 
 
 withIndent : Int -> Parser a -> Parser a
-withIndent newIndent (A.Parser parse) =
-    A.withIndent
+withIndent newIndent parser =
+    A.withIndent newIndent parser
 
 
 getIndent : Parser Int
@@ -5029,7 +5664,7 @@ toAdvancedNestable nestable =
 
 """
     , """
-effect module Time where { subscription = MySub } exposing
+module Time exposing
     ( Month(..)
     , Posix
     , Weekday(..)
@@ -5040,9 +5675,7 @@ effect module Time where { subscription = MySub } exposing
     , utc
     )
 
-import Basics exposing (..)
 import Dict
-import List exposing ((::))
 
 
 type Posix

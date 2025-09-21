@@ -28,7 +28,7 @@ namespace ElmTime;
 
 public class Program
 {
-    public static string AppVersionId => "0.4.15";
+    public static string AppVersionId => "0.4.16";
 
     private static int AdminInterfaceDefaultPort => 4000;
 
@@ -1011,7 +1011,7 @@ public class Program
                     .Extract(err => throw new Exception("Failed to load Elm compiler from " + overrideCompilerPath + ": " + err));
 
                     var elmCompilerHash =
-                    new Pine.Core.Addressing.ConcurrentPineValueHashCache()
+                    new ConcurrentPineValueHashCache()
                     .GetHash(overrideElmCompiler.CompilerEnvironment);
 
                     Console.WriteLine(
@@ -1063,13 +1063,15 @@ public class Program
                         CommandLineInterface.FormatIntegerForDisplay(environmentNodesCount) + " nodes.");
                 }
 
-                var (allListEntries, bundleResourceFile) =
-                BundledElmEnvironments.BuildBundleResourceFileJsonUtf8(compiledEnvironments);
+                var (allComponents, bundleResourceFile) =
+                    BundledDeclarations.BuildBundleFile(
+                        compiledEnvironments: compiledEnvironments,
+                        otherReusedValues: ImmutableDictionary<string, PineValue>.Empty);
 
                 Console.WriteLine(
                     "Built bundle containing " +
-                    CommandLineInterface.FormatIntegerForDisplay(allListEntries.Count) +
-                    " list entries in " +
+                    CommandLineInterface.FormatIntegerForDisplay(allComponents.Count) +
+                    " component entries in " +
                     CommandLineInterface.FormatIntegerForDisplay(bundleResourceFile.Length) + " bytes.");
 
                 var fileContent = bundleResourceFile;
@@ -1100,8 +1102,8 @@ public class Program
 
                     Console.WriteLine(
                         "Saved compact build with " +
-                        CommandLineInterface.FormatIntegerForDisplay(allListEntries.Count) +
-                        " list entries in " +
+                        CommandLineInterface.FormatIntegerForDisplay(allComponents.Count) +
+                        " component entries in " +
                         CommandLineInterface.FormatIntegerForDisplay(fileContent.Length) +
                         " bytes to " + destFilePath);
                 }
@@ -2475,7 +2477,7 @@ public class Program
             var pineVM =
                 new PineVM(evalCache: pineVMCache.EvalCache);
 
-            var parseCache = new PineVMParseCache();
+            var parseCache = new Pine.Core.CodeAnalysis.PineVMParseCache();
 
             var elmCompilerCache = new ElmCompilerCache();
 
@@ -2499,7 +2501,7 @@ public class Program
             }
 
             var parseFromEnvResult =
-                ElmInteractiveEnvironment.ParseFunctionFromElmModule(
+                Pine.Core.CodeAnalysis.ElmInteractiveEnvironment.ParseFunctionFromElmModule(
                     interactiveEnvironment: compileOk,
                     moduleName: string.Join(".", entryPointModuleNameOk.ToArray()),
                     "blobMain",
@@ -2528,7 +2530,7 @@ public class Program
                  * */
 
                 var applyMainResult =
-                    ElmInteractiveEnvironment.ApplyFunction(
+                    Pine.Core.CodeAnalysis.ElmInteractiveEnvironment.ApplyFunction(
                         pineVM,
                         functionRecord: parseFromEnvOk.functionRecord,
                         arguments: [PineValue.EmptyList]);

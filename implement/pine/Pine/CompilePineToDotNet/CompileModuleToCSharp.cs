@@ -9,7 +9,6 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using System;
-using ElmTime.ElmInteractive;
 using Microsoft.CodeAnalysis;
 using System.Text;
 
@@ -288,8 +287,8 @@ public static class CompileModuleToCSharp
                 ssaInstructions
                 .SelectMany(otherInstruction =>
                 otherInstruction.Dependencies.Where(dep =>
-                (dep.source is SSAInstructionSource.Local localDep &&
-                localDep.Index == instruction.AssignmentIndex)));
+                dep.source is SSAInstructionSource.Local localDep &&
+                localDep.Index == instruction.AssignmentIndex));
 
             var usagesTypes =
                 usages
@@ -605,9 +604,9 @@ public static class CompileModuleToCSharp
                     break;
 
                 case Expression.List list:
-                    for (var i = 0; i < list.items.Count; i++)
+                    for (var i = 0; i < list.Items.Count; i++)
                     {
-                        stack.Push(list.items[i]);
+                        stack.Push(list.Items[i]);
                     }
                     break;
 

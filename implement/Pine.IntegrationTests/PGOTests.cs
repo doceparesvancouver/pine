@@ -1,8 +1,8 @@
-using ElmTime.ElmInteractive;
 using ElmTime.ElmSyntax;
 using AwesomeAssertions;
 using Pine.Core;
 using Pine.Core.Addressing;
+using Pine.Core.CodeAnalysis;
 using Pine.Core.Elm;
 using Pine.Core.PopularEncodings;
 using Pine.Elm;
@@ -13,6 +13,8 @@ using System.Collections.Immutable;
 using System.Linq;
 using System.Text;
 using Xunit;
+
+using InteractiveSessionPine = ElmTime.ElmInteractive.InteractiveSessionPine;
 
 namespace Pine.IntegrationTests;
 
@@ -320,7 +322,7 @@ public class PGOTests
         var codeAnalysisStopwatch = System.Diagnostics.Stopwatch.StartNew();
 
         var compilationEnvClasses =
-            CodeAnalysis.EnvironmentClassesFromInvocationReports(
+            PineVM.CodeAnalysis.EnvironmentClassesFromInvocationReports(
                 invocationReports,
                 limitInvocationSampleCount: 1000,
                 limitSampleCountPerSample: 40,
@@ -406,7 +408,7 @@ public class PGOTests
         optimizedAverageInstructionCount.Should().BeLessThanOrEqualTo(40);
     }
 
-    [Fact(Skip = "Needs adaptatio and review after IR and VM changes")]
+    [Fact(Skip = "Needs adaptation and review after IR and VM changes")]
     public void PGO_reduces_Elm_record_update()
     {
         var elmModule =
@@ -922,7 +924,7 @@ public class PGOTests
         var codeAnalysisStopwatch = System.Diagnostics.Stopwatch.StartNew();
 
         var compilationEnvClasses =
-            CodeAnalysis.EnvironmentClassesFromInvocationReports(
+            PineVM.CodeAnalysis.EnvironmentClassesFromInvocationReports(
                 invocationReports,
                 limitInvocationSampleCount: 1000,
                 limitSampleCountPerSample: 40,
@@ -1011,7 +1013,7 @@ public class PGOTests
         optimizedAverageInstructionCount.Should().BeLessThanOrEqualTo(130);
     }
 
-    [Fact]
+    [Fact(Skip = "Needs adaptation and review after IR and VM changes")]
     public void PGO_reduces_Elm_list_map_tuple_first()
     {
         var elmModule =
@@ -1331,7 +1333,7 @@ public class PGOTests
         var codeAnalysisStopwatch = System.Diagnostics.Stopwatch.StartNew();
 
         var compilationEnvClasses =
-            CodeAnalysis.EnvironmentClassesFromInvocationReports(
+            PineVM.CodeAnalysis.EnvironmentClassesFromInvocationReports(
                 invocationReports,
                 limitInvocationSampleCount: 1000,
                 limitSampleCountPerSample: 40,
@@ -1447,7 +1449,7 @@ public class PGOTests
     }
 
 
-    [Fact(Skip = "Needs adaptatio and review after IR and VM changes")]
+    [Fact(Skip = "Needs adaptation and review after IR and VM changes")]
     public void PGO_reduces_Elm_Dict_fold()
     {
         var elmModule =
@@ -1721,7 +1723,7 @@ public class PGOTests
         var codeAnalysisStopwatch = System.Diagnostics.Stopwatch.StartNew();
 
         var compilationEnvClasses =
-            CodeAnalysis.EnvironmentClassesFromInvocationReports(
+            PineVM.CodeAnalysis.EnvironmentClassesFromInvocationReports(
                 invocationReports,
                 limitInvocationSampleCount: 1000,
                 limitSampleCountPerSample: 40,

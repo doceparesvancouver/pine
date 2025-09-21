@@ -18,13 +18,15 @@ public class PineIRCompiler
     {
         public NodeCompilationResult ContinueWithExpression(
             Expression expression,
-            CompilationContext context)
+            CompilationContext context,
+            PineVMParseCache parseCache)
         {
             var exprResult =
                 CompileExpressionTransitive(
                     expression,
                     context,
-                    LocalsSet);
+                    LocalsSet,
+                    parseCache);
 
             return new NodeCompilationResult(
                 Instructions.AddRange(exprResult.Instructions),
@@ -140,7 +142,8 @@ public class PineIRCompiler
                 rootExpression,
                 context:
                 CompilationContext.Init(tailCallEliminationDict),
-                prior: prior);
+                prior: prior,
+                parseCache);
     }
 
     public static bool IsRecursiveCall(
@@ -210,7 +213,8 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileExpressionTransitive(
         Expression expression,
         CompilationContext context,
-        ImmutableDictionary<Expression, int> localIndexFromExpr)
+        ImmutableDictionary<Expression, int> localIndexFromExpr,
+        PineVMParseCache parseCache)
     {
         return
             CompileExpressionTransitive(
@@ -218,7 +222,8 @@ public class PineIRCompiler
                 context: context,
                 new NodeCompilationResult(
                     Instructions: [],
-                    localIndexFromExpr));
+                    localIndexFromExpr),
+                parseCache);
     }
 
     /// <summary>
@@ -227,7 +232,8 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileExpressionTransitive(
         Expression expression,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         var subexprAppearingMultipleTimesIncludingConditional = new HashSet<Expression>();
 
@@ -328,7 +334,8 @@ public class PineIRCompiler
                 {
                     CopyToLocal = copyToLocalNew
                 },
-                prior);
+                prior,
+                parseCache);
 
         if (!prior.LocalsSet.ContainsKey(expression) && context.CopyToLocal.Contains(expression))
         {
@@ -355,7 +362,8 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileExpressionTransitiveLessCSE(
         Expression expr,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         if (prior.LocalsSet.TryGetValue(expr, out var localIndex))
         {
@@ -381,7 +389,7 @@ public class PineIRCompiler
 
             case Expression.List listExpr:
                 {
-                    if (listExpr.items.Count is 0)
+                    if (listExpr.Items.Count is 0)
                     {
                         return
                             prior
@@ -398,21 +406,22 @@ public class PineIRCompiler
 
                     var lastItemResult = prior;
 
-                    for (var i = 0; i < listExpr.items.Count; ++i)
+                    for (var i = 0; i < listExpr.Items.Count; ++i)
                     {
-                        var itemExpr = listExpr.items[i];
+                        var itemExpr = listExpr.Items[i];
 
                         lastItemResult =
                             CompileExpressionTransitive(
                                 itemExpr,
                                 context,
-                                lastItemResult);
+                                lastItemResult,
+                                parseCache);
                     }
 
                     return
                         lastItemResult
                         .AppendInstruction(
-                            StackInstruction.Build_List(listExpr.items.Count));
+                            StackInstruction.Build_List(listExpr.Items.Count));
                 }
 
             case Expression.Conditional conditional:
@@ -420,21 +429,24 @@ public class PineIRCompiler
                     CompileConditional(
                         conditional,
                         context,
-                        prior);
+                        prior,
+                        parseCache);
 
             case Expression.ParseAndEval pae:
                 return
                     CompileParseAndEval(
                         pae,
                         context,
-                        prior);
+                        prior,
+                        parseCache);
 
             case Expression.KernelApplication kernelApp:
                 return
                     CompileKernelApplication(
                         kernelApp,
                         context,
-                        prior);
+                        prior,
+                        parseCache);
 
             default:
                 throw new NotImplementedException(
@@ -445,13 +457,15 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileConditional(
         Expression.Conditional conditional,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         var afterCondition =
             CompileExpressionTransitive(
                 conditional.Condition,
                 context,
-                prior);
+                prior,
+                parseCache);
 
         var falseBranchInstructions =
             CompileExpressionTransitive(
@@ -460,7 +474,8 @@ public class PineIRCompiler
                 .AddInstructionOffset(afterCondition.Instructions.Count + 1),
                 new NodeCompilationResult(
                     Instructions: [],
-                    LocalsSet: afterCondition.LocalsSet))
+                    LocalsSet: afterCondition.LocalsSet),
+                parseCache)
             .Instructions;
 
         var trueBranchInstructions =
@@ -471,7 +486,8 @@ public class PineIRCompiler
                 .AddInstructionOffset(falseBranchInstructions.Count + 1),
                 new NodeCompilationResult(
                     Instructions: [],
-                    LocalsSet: afterCondition.LocalsSet))
+                    LocalsSet: afterCondition.LocalsSet),
+                parseCache)
             .Instructions;
 
         IReadOnlyList<StackInstruction> falseBranchInstructionsAndJump =
@@ -496,14 +512,16 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileParseAndEval(
         Expression.ParseAndEval parseAndEvalExpr,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         if (context.TailCallElimination.TryGetValue(parseAndEvalExpr, out var jumpToLoop))
         {
             var afterEnvironment =
                 prior.ContinueWithExpression(
                     parseAndEvalExpr.Environment,
-                    context);
+                    context,
+                    parseCache);
 
             var jumpOffset =
                 jumpToLoop.DestinationInstructionIndex - afterEnvironment.Instructions.Count -
@@ -525,12 +543,14 @@ public class PineIRCompiler
             var afterEnvironment =
                 prior.ContinueWithExpression(
                     parseAndEvalExpr.Environment,
-                    context);
+                    context,
+                    parseCache);
 
             var afterExpr =
                 afterEnvironment.ContinueWithExpression(
                     parseAndEvalExpr.Encoded,
-                    context);
+                    context,
+                    parseCache);
 
             return
                 afterExpr
@@ -542,7 +562,8 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileKernelApplication(
         Expression.KernelApplication kernelApplication,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         return
             kernelApplication.Function switch
@@ -551,104 +572,121 @@ public class PineIRCompiler
                 CompileExpressionTransitive(
                     kernelApplication.Input,
                     context,
-                    prior)
+                    prior,
+                    parseCache)
                 .AppendInstruction(StackInstruction.Length),
 
                 nameof(KernelFunction.negate) =>
                 CompileKernelApplication_Negate(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.equal) =>
                 CompileKernelApplication_Equal(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.head) =>
                 CompileKernelApplication_Head(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.skip) =>
                 CompileKernelApplication_Skip(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.take) =>
                 CompileKernelApplication_Take(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.concat) =>
                 CompileKernelApplication_Concat(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.reverse) =>
                 CompileKernelApplication_Reverse(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.int_add) =>
                 CompileKernelApplication_Int_Add(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.int_mul) =>
                 CompileKernelApplication_Int_Mul(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.int_is_sorted_asc) =>
                 CompileKernelApplication_Int_Is_Sorted_Asc(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.bit_and) =>
                 CompileKernelApplication_Bit_And(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.bit_or) =>
                 CompileKernelApplication_Bit_Or(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.bit_xor) =>
                 CompileKernelApplication_Bit_Xor(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.bit_not) =>
                 CompileKernelApplication_Bit_Not(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.bit_shift_left) =>
                 CompileKernelApplication_Bit_Shift_Left(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 nameof(KernelFunction.bit_shift_right) =>
                 CompileKernelApplication_Bit_Shift_Right(
                     kernelApplication.Input,
                     context,
-                    prior),
+                    prior,
+                    parseCache),
 
                 _ =>
                 throw new NotImplementedException(
@@ -659,15 +697,17 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileKernelApplication_Equal(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
-        if (KernelApplication_Equal_TryParse_Starting_With(input) is { } startingWith)
+        if (KernelApplication_Equal_TryParse_Starting_With(input, parseCache) is { } startingWith)
         {
             var afterExpr =
                 CompileExpressionTransitive(
                     startingWith.expr,
                     context,
-                    prior);
+                    prior,
+                    parseCache);
 
             return
                 afterExpr
@@ -677,19 +717,20 @@ public class PineIRCompiler
 
         if (input is Expression.List listExpr)
         {
-            if (listExpr.items.Count is 2)
+            if (listExpr.Items.Count is 2)
             {
-                if (TryEvalIndependent(listExpr.items[0]) is { } leftLiteralValue)
+                if (TryEvalIndependent(listExpr.Items[0], parseCache) is { } leftLiteralValue)
                 {
                     if (IntegerEncoding.ParseSignedIntegerRelaxed(leftLiteralValue).IsOkOrNullable() is { } leftInteger &&
-                        listExpr.items[1] is Expression.KernelApplication rightKernelApp &&
+                        listExpr.Items[1] is Expression.KernelApplication rightKernelApp &&
                         rightKernelApp.Function is nameof(KernelFunction.length))
                     {
                         var afterRight =
                             CompileExpressionTransitive(
                                 rightKernelApp.Input,
                                 context,
-                                prior);
+                                prior,
+                                parseCache);
 
                         return
                             afterRight
@@ -700,9 +741,10 @@ public class PineIRCompiler
                     {
                         var afterRight =
                             CompileExpressionTransitive(
-                                listExpr.items[1],
+                                listExpr.Items[1],
                                 context,
-                                prior);
+                                prior,
+                                parseCache);
 
                         return
                             afterRight
@@ -711,17 +753,19 @@ public class PineIRCompiler
                     }
                 }
 
-                if (TryEvalIndependent(listExpr.items[1]) is { } rightLiteralValue)
+                if (TryEvalIndependent(listExpr.Items[1], parseCache) is { } rightLiteralValue)
                 {
                     if (IntegerEncoding.ParseSignedIntegerRelaxed(rightLiteralValue).IsOkOrNullable() is { } rightInteger &&
-                        listExpr.items[0] is Expression.KernelApplication leftKernelApp &&
+                        listExpr.Items[0] is Expression.KernelApplication leftKernelApp &&
                         leftKernelApp.Function is nameof(KernelFunction.length))
                     {
                         var afterLeft =
                             CompileExpressionTransitive(
                                 leftKernelApp.Input,
                                 context,
-                                prior);
+                                prior,
+                                parseCache);
+
                         return
                             afterLeft
                             .AppendInstruction(
@@ -731,9 +775,10 @@ public class PineIRCompiler
                     {
                         var afterLeft =
                             CompileExpressionTransitive(
-                                listExpr.items[0],
+                                listExpr.Items[0],
                                 context,
-                                prior);
+                                prior,
+                                parseCache);
 
                         return
                             afterLeft
@@ -745,15 +790,17 @@ public class PineIRCompiler
                 {
                     var afterLeft =
                         CompileExpressionTransitive(
-                            listExpr.items[0],
+                            listExpr.Items[0],
                             context,
-                            prior);
+                            prior,
+                            parseCache);
 
                     var afterRight =
                         CompileExpressionTransitive(
-                            listExpr.items[1],
+                            listExpr.Items[1],
                             context,
-                            afterLeft);
+                            afterLeft,
+                            parseCache);
 
                     return
                         afterRight
@@ -766,25 +813,28 @@ public class PineIRCompiler
             CompileExpressionTransitive(
                 input,
                 context,
-                prior)
+                prior,
+                parseCache)
             .AppendInstruction(StackInstruction.Equal_Generic);
     }
 
-    private static (Expression expr, PineValue start)? KernelApplication_Equal_TryParse_Starting_With(Expression equalInput)
+    private static (Expression expr, PineValue start)? KernelApplication_Equal_TryParse_Starting_With(
+        Expression equalInput,
+        PineVMParseCache parseCache)
     {
         if (equalInput is not Expression.List inputList)
         {
             return null;
         }
 
-        if (inputList.items.Count is not 2)
+        if (inputList.Items.Count is not 2)
         {
             return null;
         }
 
         {
-            if (TryEvalIndependent(inputList.items[0]) is { } leftValue &&
-                TryParse_KernelTake_Const(inputList.items[1]) is { } rightTake)
+            if (TryEvalIndependent(inputList.Items[0], parseCache) is { } leftValue &&
+                TryParse_KernelTake_Const(inputList.Items[1], parseCache) is { } rightTake)
             {
                 if (leftValue is PineValue.BlobValue leftBlob &&
                     leftBlob.Bytes.Length == rightTake.takeCount)
@@ -795,8 +845,8 @@ public class PineIRCompiler
         }
 
         {
-            if (TryEvalIndependent(inputList.items[1]) is { } rightValue &&
-                TryParse_KernelTake_Const(inputList.items[0]) is { } leftTake)
+            if (TryEvalIndependent(inputList.Items[1], parseCache) is { } rightValue &&
+                TryParse_KernelTake_Const(inputList.Items[0], parseCache) is { } leftTake)
             {
                 if (rightValue is PineValue.BlobValue rightBlob &&
                     rightBlob.Bytes.Length == leftTake.takeCount)
@@ -812,7 +862,8 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileKernelApplication_Head(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         if (TryParse_KernelSkip(input) is { } skip)
         {
@@ -820,9 +871,10 @@ public class PineIRCompiler
                 CompileExpressionTransitive(
                     skip.sourceExpr,
                     context,
-                    prior);
+                    prior,
+                    parseCache);
 
-            if (TryParse_IndependentSignedIntegerRelaxed(skip.skipCountExpr) is { } skipCountConst)
+            if (TryParse_IndependentSignedIntegerRelaxed(skip.skipCountExpr, parseCache) is { } skipCountConst)
             {
                 return
                     afterSource
@@ -834,7 +886,8 @@ public class PineIRCompiler
                 CompileExpressionTransitive(
                     skip.skipCountExpr,
                     context,
-                    afterSource);
+                    afterSource,
+                    parseCache);
 
             return
                 afterSkipCount
@@ -845,51 +898,55 @@ public class PineIRCompiler
             CompileExpressionTransitive(
                 input,
                 context,
-                prior)
+                prior,
+                parseCache)
             .AppendInstruction(StackInstruction.Head_Generic);
     }
 
     public static NodeCompilationResult CompileKernelApplication_Skip(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
-        if (input is Expression.List listExpr && listExpr.items.Count is 2)
+        if (input is Expression.List listExpr && listExpr.Items.Count is 2)
         {
-            var skipCountExpr = listExpr.items[0];
+            var skipCountExpr = listExpr.Items[0];
 
-            var skipSourceExpr = listExpr.items[1];
+            var skipSourceExpr = listExpr.Items[1];
 
             var afterSource =
                 CompileExpressionTransitive(
                     skipSourceExpr,
                     context,
-                    prior);
+                    prior,
+                    parseCache);
 
-            if (TryParse_IndependentSignedIntegerRelaxed(skipCountExpr) is { } skipCount)
+            if (TryParse_IndependentSignedIntegerRelaxed(skipCountExpr, parseCache) is { } skipCount)
             {
                 if (skipCount.IsOne &&
                     skipSourceExpr is Expression.KernelApplication skipSourceKernelApp &&
                     skipSourceKernelApp.Function is nameof(KernelFunction.int_add) &&
                     skipSourceKernelApp.Input is Expression.List skipSourceAddInputList &&
-                    skipSourceAddInputList.items.Count is 2)
+                    skipSourceAddInputList.Items.Count is 2)
                 {
                     NodeCompilationResult? ContinueForAddZeroOperand(Expression addZeroOperand)
                     {
                         if (addZeroOperand is Expression.KernelApplication addOperandKernelApp &&
                             addOperandKernelApp.Function is nameof(KernelFunction.concat) &&
                             addOperandKernelApp.Input is Expression.List concatList &&
-                            concatList.items.Count is 2 &&
-                            TryEvalIndependent(concatList.items[0]) is { } prependValue &&
+                            concatList.Items.Count is 2 &&
+                            TryEvalIndependent(concatList.Items[0], parseCache) is { } prependValue &&
                             prependValue is PineValue.BlobValue prependBlob &&
                             prependBlob.Bytes.Length is 1 &&
                             prependBlob.Bytes.Span[0] is 2 or 4)
                         {
                             var afterSource =
                                 CompileExpressionTransitive(
-                                    concatList.items[1],
+                                    concatList.Items[1],
                                     context,
-                                    prior);
+                                    prior,
+                                    parseCache);
 
                             return
                                 afterSource
@@ -901,18 +958,18 @@ public class PineIRCompiler
                     }
 
                     {
-                        if (TryParse_IndependentSignedIntegerRelaxed(skipSourceAddInputList.items[0]) is { } skipSourceAddValue &&
+                        if (TryParse_IndependentSignedIntegerRelaxed(skipSourceAddInputList.Items[0], parseCache) is { } skipSourceAddValue &&
                             skipSourceAddValue.IsZero &&
-                            ContinueForAddZeroOperand(skipSourceAddInputList.items[1]) is { } specialized)
+                            ContinueForAddZeroOperand(skipSourceAddInputList.Items[1]) is { } specialized)
                         {
                             return specialized;
                         }
                     }
 
                     {
-                        if (TryParse_IndependentSignedIntegerRelaxed(skipSourceAddInputList.items[1]) is { } skipSourceAddValue &&
+                        if (TryParse_IndependentSignedIntegerRelaxed(skipSourceAddInputList.Items[1], parseCache) is { } skipSourceAddValue &&
                             skipSourceAddValue.IsZero &&
-                            ContinueForAddZeroOperand(skipSourceAddInputList.items[0]) is { } specialized)
+                            ContinueForAddZeroOperand(skipSourceAddInputList.Items[0]) is { } specialized)
                         {
                             return specialized;
                         }
@@ -930,7 +987,8 @@ public class PineIRCompiler
                     CompileExpressionTransitive(
                         skipCountExpr,
                         context,
-                        afterSource);
+                        afterSource,
+                        parseCache);
 
                 return
                     afterSkipCount
@@ -942,34 +1000,38 @@ public class PineIRCompiler
             CompileExpressionTransitive(
                 input,
                 context,
-                prior)
+                prior,
+                parseCache)
             .AppendInstruction(StackInstruction.Skip_Generic);
     }
 
     public static NodeCompilationResult CompileKernelApplication_Take(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
-        if (input is Expression.List listExpr && listExpr.items.Count is 2)
+        if (input is Expression.List listExpr && listExpr.Items.Count is 2)
         {
-            var takeCountValueExpr = listExpr.items[0];
+            var takeCountValueExpr = listExpr.Items[0];
 
-            if (TryParse_KernelSkip(listExpr.items[1]) is { } sourceSkip)
+            if (TryParse_KernelSkip(listExpr.Items[1]) is { } sourceSkip)
             {
                 var afterSource =
                     CompileExpressionTransitive(
                         sourceSkip.sourceExpr,
                         context,
-                        prior);
+                        prior,
+                        parseCache);
 
                 var afterSkipCount =
                     CompileExpressionTransitive(
                         sourceSkip.skipCountExpr,
                         context,
-                        afterSource);
+                        afterSource,
+                        parseCache);
 
-                if (TryParse_IndependentSignedIntegerRelaxed(takeCountValueExpr) is { } takeCount)
+                if (TryParse_IndependentSignedIntegerRelaxed(takeCountValueExpr, parseCache) is { } takeCount)
                 {
                     return
                         afterSkipCount
@@ -982,7 +1044,8 @@ public class PineIRCompiler
                         CompileExpressionTransitive(
                             takeCountValueExpr,
                             context,
-                            afterSkipCount);
+                            afterSkipCount,
+                            parseCache);
 
                     return
                         afterTakeCount
@@ -994,9 +1057,10 @@ public class PineIRCompiler
             {
                 var afterSource =
                     CompileExpressionTransitive(
-                        listExpr.items[1],
+                        listExpr.Items[1],
                         context,
-                        prior);
+                        prior,
+                        parseCache);
 
                 if (takeCountValueExpr is Expression.Literal takeCountLiteralExpr)
                 {
@@ -1013,7 +1077,8 @@ public class PineIRCompiler
                     CompileExpressionTransitive(
                         takeCountValueExpr,
                         context,
-                        afterSource);
+                        afterSource,
+                        parseCache);
 
                 return
                     afterTakeCount
@@ -1025,32 +1090,36 @@ public class PineIRCompiler
             CompileExpressionTransitive(
                 input,
                 context,
-                prior)
+                prior,
+                parseCache)
             .AppendInstruction(StackInstruction.Take_Generic);
     }
 
     public static NodeCompilationResult CompileKernelApplication_Concat(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         if (input is Expression.List listExpr)
         {
-            if (listExpr.items.Count is 2)
+            if (listExpr.Items.Count is 2)
             {
-                if (listExpr.items[0] is Expression.List leftListExpr && leftListExpr.items.Count is 1)
+                if (listExpr.Items[0] is Expression.List leftListExpr && leftListExpr.Items.Count is 1)
                 {
                     var afterLeft =
                         CompileExpressionTransitive(
-                            leftListExpr.items[0],
+                            leftListExpr.Items[0],
                             context,
-                            prior);
+                            prior,
+                            parseCache);
 
                     var afterRight =
                         CompileExpressionTransitive(
-                            listExpr.items[1],
+                            listExpr.Items[1],
                             context,
-                            afterLeft);
+                            afterLeft,
+                            parseCache);
 
                     return
                         afterRight
@@ -1060,15 +1129,16 @@ public class PineIRCompiler
 
             var concatOps = prior;
 
-            for (var i = 0; i < listExpr.items.Count; ++i)
+            for (var i = 0; i < listExpr.Items.Count; ++i)
             {
-                var item = listExpr.items[i];
+                var item = listExpr.Items[i];
 
                 var itemOps =
                     CompileExpressionTransitive(
                         item,
                         context,
-                        concatOps);
+                        concatOps,
+                        parseCache);
 
                 concatOps = itemOps;
 
@@ -1088,7 +1158,8 @@ public class PineIRCompiler
                 CompileExpressionTransitive(
                     input,
                     context,
-                    prior)
+                    prior,
+                    parseCache)
                 .AppendInstruction(StackInstruction.Concat_Generic);
         }
     }
@@ -1096,9 +1167,10 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileKernelApplication_Reverse(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
-        if (TryParse_KernelTake_Const(input) is { } takeConst &&
+        if (TryParse_KernelTake_Const(input, parseCache) is { } takeConst &&
             takeConst.sourceExpr is Expression.KernelApplication takeSourceKernelApp &&
             takeSourceKernelApp.Function is nameof(KernelFunction.reverse))
         {
@@ -1106,7 +1178,8 @@ public class PineIRCompiler
                 CompileExpressionTransitive(
                     takeSourceKernelApp.Input,
                     context,
-                    prior);
+                    prior,
+                    parseCache);
 
             return
                 afterSource
@@ -1117,40 +1190,46 @@ public class PineIRCompiler
             CompileExpressionTransitive(
                 input,
                 context,
-                prior)
+                prior,
+                parseCache)
             .AppendInstruction(StackInstruction.Reverse);
     }
 
     public static NodeCompilationResult CompileKernelApplication_Negate(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         if (input is Expression.KernelApplication innerKernelApp)
         {
             if (innerKernelApp.Function is nameof(KernelFunction.equal) &&
-                innerKernelApp.Input is Expression.List equalList && equalList.items.Count is 2)
+                innerKernelApp.Input is Expression.List equalList && equalList.Items.Count is 2)
             {
-                if (equalList.items[0] is Expression.Literal leftLiteralExpr)
+                if (equalList.Items[0] is Expression.Literal leftLiteralExpr)
                 {
                     var afterRight =
                         CompileExpressionTransitive(
-                            equalList.items[1],
+                            equalList.Items[1],
                             context,
-                            prior);
+                            prior,
+                            parseCache);
+
                     return
                         afterRight
                         .AppendInstruction(
                             StackInstruction.Not_Equal_Binary_Const(leftLiteralExpr.Value));
                 }
 
-                if (equalList.items[1] is Expression.Literal rightLiteralExpr)
+                if (equalList.Items[1] is Expression.Literal rightLiteralExpr)
                 {
                     var afterLeft =
                         CompileExpressionTransitive(
-                            equalList.items[0],
+                            equalList.Items[0],
                             context,
-                            prior);
+                            prior,
+                            parseCache);
+
                     return
                         afterLeft
                         .AppendInstruction(
@@ -1160,15 +1239,17 @@ public class PineIRCompiler
                 {
                     var afterLeft =
                         CompileExpressionTransitive(
-                            equalList.items[0],
+                            equalList.Items[0],
                             context,
-                            prior);
+                            prior,
+                            parseCache);
 
                     var afterRight =
                         CompileExpressionTransitive(
-                            equalList.items[1],
+                            equalList.Items[1],
                             context,
-                            afterLeft);
+                            afterLeft,
+                            parseCache);
 
                     return
                         afterRight
@@ -1177,7 +1258,7 @@ public class PineIRCompiler
             }
 
             if (innerKernelApp.Function is nameof(KernelFunction.int_is_sorted_asc) &&
-                innerKernelApp.Input is Expression.List isSortedAscList && isSortedAscList.items.Count is 2)
+                innerKernelApp.Input is Expression.List isSortedAscList && isSortedAscList.Items.Count is 2)
             {
                 /*
                  * not (int_is_sorted_asc [a, b]) = b <= a
@@ -1185,15 +1266,17 @@ public class PineIRCompiler
 
                 var afterLeft =
                     CompileExpressionTransitive(
-                        isSortedAscList.items[1],
+                        isSortedAscList.Items[1],
                         context,
-                        prior);
+                        prior,
+                        parseCache);
 
                 var afterRight =
                     CompileExpressionTransitive(
-                        isSortedAscList.items[0],
+                        isSortedAscList.Items[0],
                         context,
-                        afterLeft);
+                        afterLeft,
+                        parseCache);
 
                 return
                     afterRight
@@ -1205,18 +1288,20 @@ public class PineIRCompiler
             CompileExpressionTransitive(
                 input,
                 context,
-                prior)
+                prior,
+                parseCache)
             .AppendInstruction(StackInstruction.Negate);
     }
 
     public static NodeCompilationResult CompileKernelApplication_Int_Add(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         if (input is Expression.List listExpr)
         {
-            if (listExpr.items.Count is 0)
+            if (listExpr.Items.Count is 0)
             {
                 return
                     prior
@@ -1229,9 +1314,9 @@ public class PineIRCompiler
             var varItemsAdd = new List<Expression>();
             var varItemsSubtract = new List<Expression>();
 
-            for (var i = 0; i < listExpr.items.Count; ++i)
+            for (var i = 0; i < listExpr.Items.Count; ++i)
             {
-                var itemExpr = listExpr.items[i];
+                var itemExpr = listExpr.Items[i];
 
                 if (itemExpr is Expression.Literal literalExpr)
                 {
@@ -1274,7 +1359,8 @@ public class PineIRCompiler
                         CompileExpressionTransitive(
                             itemExpr,
                             context,
-                            addOps);
+                            addOps,
+                            parseCache);
 
                     addOps = itemOps;
 
@@ -1289,13 +1375,14 @@ public class PineIRCompiler
 
                 if (varItemsAdd.Count is 1 && varItemsSubtract.Count is 0)
                 {
-                    if (IsIntUnsigned(firstVarItemAdd) is { } unsignedExpr)
+                    if (IsIntUnsigned(firstVarItemAdd, parseCache) is { } unsignedExpr)
                     {
                         var addOps =
                             CompileExpressionTransitive(
                                 unsignedExpr,
                                 context,
-                                prior);
+                                prior,
+                                parseCache);
 
                         return
                             addOps
@@ -1309,7 +1396,8 @@ public class PineIRCompiler
                         CompileExpressionTransitive(
                             firstVarItemAdd,
                             context,
-                            prior);
+                            prior,
+                            parseCache);
 
                     for (var i = 1; i < varItemsAdd.Count; ++i)
                     {
@@ -1319,7 +1407,8 @@ public class PineIRCompiler
                             CompileExpressionTransitive(
                                 itemExpr,
                                 context,
-                                addOps);
+                                addOps,
+                                parseCache);
 
                         addOps = itemOps;
 
@@ -1336,7 +1425,8 @@ public class PineIRCompiler
                             CompileExpressionTransitive(
                                 itemExpr,
                                 context,
-                                addOps);
+                                addOps,
+                                parseCache);
 
                         addOps = itemOps;
 
@@ -1368,24 +1458,27 @@ public class PineIRCompiler
                 CompileExpressionTransitive(
                     input,
                     context,
-                    prior)
+                    prior,
+                    parseCache)
                 .AppendInstruction(StackInstruction.Int_Add_Generic);
         }
     }
 
-    private static Expression? IsIntUnsigned(Expression expr)
+    private static Expression? IsIntUnsigned(
+        Expression expr,
+        PineVMParseCache parseCache)
     {
         if (expr is Expression.KernelApplication kernelApp &&
             kernelApp.Function is nameof(KernelFunction.concat) &&
             kernelApp.Input is Expression.List inputList &&
-            inputList.items.Count is 2)
+            inputList.Items.Count is 2)
         {
-            var prependedExpr = inputList.items[0];
+            var prependedExpr = inputList.Items[0];
 
             if (!prependedExpr.ReferencesEnvironment)
             {
-                if (CompilePineToDotNet.ReducePineExpression.TryEvaluateExpressionIndependent(
-                    prependedExpr).IsOkOrNull() is not
+                if (ReducePineExpression.TryEvaluateExpressionIndependent(
+                    prependedExpr, parseCache).IsOkOrNull() is not
                     { } prependedValue)
                 {
                     return null;
@@ -1395,7 +1488,7 @@ public class PineIRCompiler
                     prependedBlob.Bytes.Length is 1 &&
                     prependedBlob.Bytes.Span[0] is 4)
                 {
-                    return inputList.items[1];
+                    return inputList.Items[1];
                 }
             }
         }
@@ -1403,19 +1496,21 @@ public class PineIRCompiler
         return null;
     }
 
-    private static Expression? IsIntUnsignedNegated(Expression expr)
+    private static Expression? IsIntUnsignedNegated(
+        Expression expr,
+        PineVMParseCache parseCache)
     {
         if (expr is Expression.KernelApplication kernelApp &&
             kernelApp.Function is nameof(KernelFunction.concat) &&
             kernelApp.Input is Expression.List inputList &&
-            inputList.items.Count is 2)
+            inputList.Items.Count is 2)
         {
-            var prependedExpr = inputList.items[0];
+            var prependedExpr = inputList.Items[0];
 
             if (!prependedExpr.ReferencesEnvironment)
             {
-                if (CompilePineToDotNet.ReducePineExpression.TryEvaluateExpressionIndependent(
-                    prependedExpr).IsOkOrNull() is not
+                if (ReducePineExpression.TryEvaluateExpressionIndependent(
+                    prependedExpr, parseCache).IsOkOrNull() is not
                     { } prependedValue)
                 {
                     return null;
@@ -1425,7 +1520,7 @@ public class PineIRCompiler
                     prependedBlob.Bytes.Length is 1 &&
                     prependedBlob.Bytes.Span[0] is 2)
                 {
-                    return inputList.items[1];
+                    return inputList.Items[1];
                 }
             }
         }
@@ -1444,23 +1539,23 @@ public class PineIRCompiler
 
 
             if (kernelApp.Function is nameof(KernelFunction.int_mul) &&
-               kernelApp.Input is Expression.List mulListExpr && mulListExpr.items.Count is 2)
+               kernelApp.Input is Expression.List mulListExpr && mulListExpr.Items.Count is 2)
             {
                 {
-                    if (mulListExpr.items[0] is Expression.Literal literalExpr &&
+                    if (mulListExpr.Items[0] is Expression.Literal literalExpr &&
                         KernelFunction.SignedIntegerFromValueRelaxed(literalExpr.Value) is { } leftInt &&
                         leftInt == -1)
                     {
-                        return mulListExpr.items[1];
+                        return mulListExpr.Items[1];
                     }
                 }
 
                 {
-                    if (mulListExpr.items[1] is Expression.Literal literalExpr &&
+                    if (mulListExpr.Items[1] is Expression.Literal literalExpr &&
                         KernelFunction.SignedIntegerFromValueRelaxed(literalExpr.Value) is { } rightInt &&
                         rightInt == -1)
                     {
-                        return mulListExpr.items[0];
+                        return mulListExpr.Items[0];
                     }
                 }
             }
@@ -1472,11 +1567,12 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileKernelApplication_Int_Mul(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         if (input is Expression.List listExpr)
         {
-            if (listExpr.items.Count is 0)
+            if (listExpr.Items.Count is 0)
             {
                 return
                     prior
@@ -1488,9 +1584,9 @@ public class PineIRCompiler
             BigInteger constItemsProduct = 1;
             var varItems = new List<Expression>();
 
-            for (var i = 0; i < listExpr.items.Count; ++i)
+            for (var i = 0; i < listExpr.Items.Count; ++i)
             {
-                var itemExpr = listExpr.items[i];
+                var itemExpr = listExpr.Items[i];
 
                 if (itemExpr is Expression.Literal literalExpr)
                 {
@@ -1525,7 +1621,8 @@ public class PineIRCompiler
                 CompileExpressionTransitive(
                     firstVarItem,
                     context,
-                    prior);
+                    prior,
+                    parseCache);
 
             for (var i = 1; i < varItems.Count; ++i)
             {
@@ -1535,7 +1632,8 @@ public class PineIRCompiler
                     CompileExpressionTransitive(
                         itemExpr,
                         context,
-                        mulOps);
+                        mulOps,
+                        parseCache);
 
                 mulOps = itemOps;
 
@@ -1560,7 +1658,8 @@ public class PineIRCompiler
                 CompileExpressionTransitive(
                     input,
                     context,
-                    prior)
+                    prior,
+                    parseCache)
                 .AppendInstruction(StackInstruction.Int_Mul_Generic);
         }
     }
@@ -1568,22 +1667,24 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileKernelApplication_Int_Is_Sorted_Asc(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
-        if (Int_Is_Sorted_Asc_TryParseIsIntegerSign(input) is { } isIntegerWithSign)
+        if (Int_Is_Sorted_Asc_TryParseIsIntegerSign(input, parseCache) is { } isIntegerWithSign)
         {
             return
                 CompileExpressionTransitive(
                     isIntegerWithSign.expr,
                     context,
-                    prior)
+                    prior,
+                    parseCache)
                 .AppendInstruction(
                     StackInstruction.Starts_With_Const(PineValue.BlobSingleByte(isIntegerWithSign.sign)));
         }
 
         if (input is Expression.List listExpr)
         {
-            if (listExpr.items.Count is 0 || listExpr.items.Count is 1)
+            if (listExpr.Items.Count is 0 || listExpr.Items.Count is 1)
             {
                 return
                     prior
@@ -1591,20 +1692,21 @@ public class PineIRCompiler
                         StackInstruction.Push_Literal(PineKernelValues.TrueValue));
             }
 
-            if (listExpr.items.Count is 2)
+            if (listExpr.Items.Count is 2)
             {
-                if (listExpr.items[0] is Expression.Literal leftLiteralExpr &&
+                if (listExpr.Items[0] is Expression.Literal leftLiteralExpr &&
                     KernelFunction.SignedIntegerFromValueRelaxed(leftLiteralExpr.Value) is { } leftInt)
                 {
-                    var rightExpr = listExpr.items[1];
+                    var rightExpr = listExpr.Items[1];
 
-                    if (IsIntUnsigned(rightExpr) is { } rightUnsigned)
+                    if (IsIntUnsigned(rightExpr, parseCache) is { } rightUnsigned)
                     {
                         var afterRight =
                             CompileExpressionTransitive(
                                 rightUnsigned,
                                 context,
-                                prior);
+                                prior,
+                                parseCache);
 
                         return
                             afterRight
@@ -1617,7 +1719,8 @@ public class PineIRCompiler
                             CompileExpressionTransitive(
                                 rightExpr,
                                 context,
-                                prior);
+                                prior,
+                                parseCache);
 
                         return
                             afterRight
@@ -1626,18 +1729,19 @@ public class PineIRCompiler
                     }
                 }
 
-                if (listExpr.items[1] is Expression.Literal rightLiteralExpr &&
+                if (listExpr.Items[1] is Expression.Literal rightLiteralExpr &&
                     KernelFunction.SignedIntegerFromValueRelaxed(rightLiteralExpr.Value) is { } rightInt)
                 {
-                    var leftExpr = listExpr.items[0];
+                    var leftExpr = listExpr.Items[0];
 
-                    if (IsIntUnsigned(leftExpr) is { } leftUnsigned)
+                    if (IsIntUnsigned(leftExpr, parseCache) is { } leftUnsigned)
                     {
                         var afterLeft =
                             CompileExpressionTransitive(
                                 leftUnsigned,
                                 context,
-                                prior);
+                                prior,
+                                parseCache);
 
                         return
                             afterLeft
@@ -1650,7 +1754,8 @@ public class PineIRCompiler
                             CompileExpressionTransitive(
                                 leftExpr,
                                 context,
-                                prior);
+                                prior,
+                                parseCache);
 
                         return
                             afterLeft
@@ -1662,15 +1767,17 @@ public class PineIRCompiler
                 {
                     var afterLeft =
                         CompileExpressionTransitive(
-                            listExpr.items[0],
+                            listExpr.Items[0],
                             context,
-                            prior);
+                            prior,
+                            parseCache);
 
                     var afterRight =
                         CompileExpressionTransitive(
-                            listExpr.items[1],
+                            listExpr.Items[1],
                             context,
-                            afterLeft);
+                            afterLeft,
+                            parseCache);
 
                     return
                         afterRight
@@ -1678,17 +1785,17 @@ public class PineIRCompiler
                 }
             }
 
-            if (listExpr.items.Count is 3)
+            if (listExpr.Items.Count is 3)
             {
-                if (listExpr.items[0] is Expression.Literal leftLiteralExpr &&
+                if (listExpr.Items[0] is Expression.Literal leftLiteralExpr &&
                     KernelFunction.SignedIntegerFromValueRelaxed(leftLiteralExpr.Value) is { } leftInt)
                 {
-                    if (listExpr.items[2] is Expression.Literal rightLiteralExpr &&
+                    if (listExpr.Items[2] is Expression.Literal rightLiteralExpr &&
                         KernelFunction.SignedIntegerFromValueRelaxed(rightLiteralExpr.Value) is { } rightInt)
                     {
-                        var middleExpr = listExpr.items[1];
+                        var middleExpr = listExpr.Items[1];
 
-                        if (IsIntUnsigned(middleExpr) is { } middleUnsigned)
+                        if (IsIntUnsigned(middleExpr, parseCache) is { } middleUnsigned)
                         {
                             var contextSettingLocal =
                                 context
@@ -1702,7 +1809,8 @@ public class PineIRCompiler
                                 CompileExpressionTransitive(
                                     middleUnsigned,
                                     contextSettingLocal,
-                                    prior);
+                                    prior,
+                                    parseCache);
 
                             return
                                 afterMiddle
@@ -1729,7 +1837,8 @@ public class PineIRCompiler
                                 CompileExpressionTransitive(
                                     middleExpr,
                                     contextSettingLocal,
-                                    prior);
+                                    prior,
+                                    parseCache);
 
                             return
                                 afterMiddle
@@ -1751,30 +1860,33 @@ public class PineIRCompiler
             CompileExpressionTransitive(
                 input,
                 context,
-                prior)
+                prior,
+                parseCache)
             .AppendInstruction(StackInstruction.Int_Is_Sorted_Asc_Generic);
     }
 
-    private static (Expression expr, byte sign)? Int_Is_Sorted_Asc_TryParseIsIntegerSign(Expression input)
+    private static (Expression expr, byte sign)? Int_Is_Sorted_Asc_TryParseIsIntegerSign(
+        Expression input,
+        PineVMParseCache parseCache)
     {
         if (input is not Expression.List inputList)
         {
             return null;
         }
 
-        if (inputList.items.Count is not 2)
+        if (inputList.Items.Count is not 2)
         {
             return null;
         }
 
-        if (TryParse_IndependentSignedIntegerRelaxed(inputList.items[0]) == 0)
+        if (TryParse_IndependentSignedIntegerRelaxed(inputList.Items[0], parseCache) == 0)
         {
-            return (inputList.items[1], 4);
+            return (inputList.Items[1], 4);
         }
 
-        if (TryParse_IndependentSignedIntegerRelaxed(inputList.items[1]) == -1)
+        if (TryParse_IndependentSignedIntegerRelaxed(inputList.Items[1], parseCache) == -1)
         {
-            return (inputList.items[0], 2);
+            return (inputList.Items[0], 2);
         }
 
         return null;
@@ -1783,11 +1895,12 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileKernelApplication_Bit_And(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         if (input is Expression.List listExpr)
         {
-            if (listExpr.items.Count is 0)
+            if (listExpr.Items.Count is 0)
             {
                 return
                     prior
@@ -1798,9 +1911,9 @@ public class PineIRCompiler
             var constItems = new List<PineValue>();
             var varItems = new List<Expression>();
 
-            for (var i = 0; i < listExpr.items.Count; ++i)
+            for (var i = 0; i < listExpr.Items.Count; ++i)
             {
-                var itemExpr = listExpr.items[i];
+                var itemExpr = listExpr.Items[i];
 
                 if (itemExpr is Expression.Literal literalExpr)
                 {
@@ -1822,7 +1935,8 @@ public class PineIRCompiler
                     CompileExpressionTransitive(
                         itemExpr,
                         context,
-                        andOps);
+                        andOps,
+                        parseCache);
 
                 andOps = itemOps;
 
@@ -1851,7 +1965,8 @@ public class PineIRCompiler
                 CompileExpressionTransitive(
                     input,
                     context,
-                    prior)
+                    prior,
+                    parseCache)
                 .AppendInstruction(StackInstruction.Bit_And_Generic);
         }
     }
@@ -1859,11 +1974,12 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileKernelApplication_Bit_Or(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         if (input is Expression.List listExpr)
         {
-            if (listExpr.items.Count is 0)
+            if (listExpr.Items.Count is 0)
             {
                 return
                     prior
@@ -1874,9 +1990,9 @@ public class PineIRCompiler
             var constItems = new List<PineValue>();
             var varItems = new List<Expression>();
 
-            for (var i = 0; i < listExpr.items.Count; ++i)
+            for (var i = 0; i < listExpr.Items.Count; ++i)
             {
-                var itemExpr = listExpr.items[i];
+                var itemExpr = listExpr.Items[i];
 
                 if (itemExpr is Expression.Literal literalExpr)
                 {
@@ -1898,7 +2014,8 @@ public class PineIRCompiler
                     CompileExpressionTransitive(
                         itemExpr,
                         context,
-                        orOps);
+                        orOps,
+                        parseCache);
 
                 orOps = itemOps;
 
@@ -1927,7 +2044,8 @@ public class PineIRCompiler
                 CompileExpressionTransitive(
                     input,
                     context,
-                    prior)
+                    prior,
+                    parseCache)
                 .AppendInstruction(StackInstruction.Bit_Or_Generic);
         }
     }
@@ -1935,11 +2053,12 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileKernelApplication_Bit_Xor(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         if (input is Expression.List listExpr)
         {
-            if (listExpr.items.Count is 0)
+            if (listExpr.Items.Count is 0)
             {
                 return
                     prior
@@ -1949,15 +2068,16 @@ public class PineIRCompiler
 
             var xorOps = prior;
 
-            for (var i = 0; i < listExpr.items.Count; ++i)
+            for (var i = 0; i < listExpr.Items.Count; ++i)
             {
-                var itemExpr = listExpr.items[i];
+                var itemExpr = listExpr.Items[i];
 
                 var itemOps =
                     CompileExpressionTransitive(
                         itemExpr,
                         context,
-                        xorOps);
+                        xorOps,
+                        parseCache);
 
                 xorOps = itemOps;
 
@@ -1977,7 +2097,8 @@ public class PineIRCompiler
                 CompileExpressionTransitive(
                     input,
                     context,
-                    prior)
+                    prior,
+                    parseCache)
                 .AppendInstruction(StackInstruction.Bit_Xor_Generic);
         }
     }
@@ -1985,28 +2106,31 @@ public class PineIRCompiler
     public static NodeCompilationResult CompileKernelApplication_Bit_Not(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
         return
             CompileExpressionTransitive(
                 input,
                 context,
-                prior)
+                prior,
+                parseCache)
             .AppendInstruction(StackInstruction.Bit_Not);
     }
 
     public static NodeCompilationResult CompileKernelApplication_Bit_Shift_Left(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
-        if (input is Expression.List listExpr && listExpr.items.Count is 2)
+        if (input is Expression.List listExpr && listExpr.Items.Count is 2)
         {
             var shiftCountExpr =
-                listExpr.items[0];
+                listExpr.Items[0];
 
             var sourceExpr =
-                listExpr.items[1];
+                listExpr.Items[1];
 
             if (shiftCountExpr is Expression.Literal shiftCountLiteralExpr &&
                 KernelFunction.SignedIntegerFromValueRelaxed(shiftCountLiteralExpr.Value) is { } shiftCount)
@@ -2015,7 +2139,8 @@ public class PineIRCompiler
                     CompileExpressionTransitive(
                         sourceExpr,
                         context,
-                        prior)
+                        prior,
+                        parseCache)
                     .AppendInstruction(
                         StackInstruction.Bit_Shift_Left_Const((int)shiftCount));
             }
@@ -2024,13 +2149,15 @@ public class PineIRCompiler
                 CompileExpressionTransitive(
                     sourceExpr,
                     context,
-                    prior);
+                    prior,
+                    parseCache);
 
             var shiftCountOps =
                 CompileExpressionTransitive(
                     shiftCountExpr,
                     context,
-                    sourceOps);
+                    sourceOps,
+                    parseCache);
 
             return
                 shiftCountOps
@@ -2041,22 +2168,24 @@ public class PineIRCompiler
             CompileExpressionTransitive(
                 input,
                 context,
-                prior)
+                prior,
+                parseCache)
             .AppendInstruction(StackInstruction.Bit_Shift_Left_Generic);
     }
 
     public static NodeCompilationResult CompileKernelApplication_Bit_Shift_Right(
         Expression input,
         CompilationContext context,
-        NodeCompilationResult prior)
+        NodeCompilationResult prior,
+        PineVMParseCache parseCache)
     {
-        if (input is Expression.List listExpr && listExpr.items.Count is 2)
+        if (input is Expression.List listExpr && listExpr.Items.Count is 2)
         {
             var shiftCountExpr =
-                listExpr.items[0];
+                listExpr.Items[0];
 
             var sourceExpr =
-                listExpr.items[1];
+                listExpr.Items[1];
 
             if (shiftCountExpr is Expression.Literal shiftCountLiteralExpr &&
                 KernelFunction.SignedIntegerFromValueRelaxed(shiftCountLiteralExpr.Value) is { } shiftCount)
@@ -2065,7 +2194,8 @@ public class PineIRCompiler
                     CompileExpressionTransitive(
                         sourceExpr,
                         context,
-                        prior)
+                        prior,
+                        parseCache)
                     .AppendInstruction(
                         StackInstruction.Bit_Shift_Right_Const((int)shiftCount));
             }
@@ -2074,13 +2204,15 @@ public class PineIRCompiler
                 CompileExpressionTransitive(
                     sourceExpr,
                     context,
-                    prior);
+                    prior,
+                    parseCache);
 
             var shiftCountOps =
                 CompileExpressionTransitive(
                     shiftCountExpr,
                     context,
-                    sourceOps);
+                    sourceOps,
+                    parseCache);
 
             return
                 shiftCountOps
@@ -2091,7 +2223,8 @@ public class PineIRCompiler
             CompileExpressionTransitive(
                 input,
                 context,
-                prior)
+                prior,
+                parseCache)
             .AppendInstruction(StackInstruction.Bit_Shift_Right_Generic);
     }
 
@@ -2108,34 +2241,36 @@ public class PineIRCompiler
         }
 
         if (kernelApp.Function is nameof(KernelFunction.int_mul) &&
-            kernelApp.Input is Expression.List mulList && mulList.items.Count is 2)
+            kernelApp.Input is Expression.List mulList && mulList.Items.Count is 2)
         {
-            if (mulList.items[0] is Expression.Literal literalExpr &&
+            if (mulList.Items[0] is Expression.Literal literalExpr &&
                 KernelFunction.SignedIntegerFromValueRelaxed(literalExpr.Value) is { } literalValue &&
                 literalValue == -1)
             {
-                return mulList.items[1];
+                return mulList.Items[1];
             }
 
-            if (mulList.items[1] is Expression.Literal literalExpr2 &&
+            if (mulList.Items[1] is Expression.Literal literalExpr2 &&
                 KernelFunction.SignedIntegerFromValueRelaxed(literalExpr2.Value) is { } literalValue2 &&
                 literalValue2 == -1)
             {
-                return mulList.items[0];
+                return mulList.Items[0];
             }
         }
 
         return null;
     }
 
-    private static (BigInteger skipCount, Expression sourceExpr)? TryParse_KernelSkip_Const(Expression expression)
+    private static (BigInteger skipCount, Expression sourceExpr)? TryParse_KernelSkip_Const(
+        Expression expression,
+        PineVMParseCache parseCache)
     {
         if (TryParse_KernelSkip(expression) is not { } parsed)
         {
             return null;
         }
 
-        if (TryParse_IndependentSignedIntegerRelaxed(parsed.skipCountExpr) is not { } skipCount)
+        if (TryParse_IndependentSignedIntegerRelaxed(parsed.skipCountExpr, parseCache) is not { } skipCount)
         {
             return null;
         }
@@ -2148,25 +2283,27 @@ public class PineIRCompiler
         if (expression is not Expression.KernelApplication kernelApp ||
             kernelApp.Function is not nameof(KernelFunction.skip) ||
             kernelApp.Input is not Expression.List skipList ||
-            skipList.items.Count is not 2)
+            skipList.Items.Count is not 2)
         {
             return null;
         }
 
-        var skipCountExpr = skipList.items[0];
-        var sourceExpr = skipList.items[1];
+        var skipCountExpr = skipList.Items[0];
+        var sourceExpr = skipList.Items[1];
 
         return (skipCountExpr, sourceExpr);
     }
 
-    private static (BigInteger takeCount, Expression sourceExpr)? TryParse_KernelTake_Const(Expression expression)
+    private static (BigInteger takeCount, Expression sourceExpr)? TryParse_KernelTake_Const(
+        Expression expression,
+        PineVMParseCache parseCache)
     {
         if (TryParse_KernelTake(expression) is not { } parsed)
         {
             return null;
         }
 
-        if (TryParse_IndependentSignedIntegerRelaxed(parsed.takeCountExpr) is not { } takeCount)
+        if (TryParse_IndependentSignedIntegerRelaxed(parsed.takeCountExpr, parseCache) is not { } takeCount)
         {
             return null;
         }
@@ -2174,26 +2311,29 @@ public class PineIRCompiler
         return (takeCount, parsed.sourceExpr);
     }
 
-    private static (Expression takeCountExpr, Expression sourceExpr)? TryParse_KernelTake(Expression expression)
+    private static (Expression takeCountExpr, Expression sourceExpr)? TryParse_KernelTake(
+        Expression expression)
     {
         if (expression is not Expression.KernelApplication kernelApp ||
             kernelApp.Function is not nameof(KernelFunction.take) ||
             kernelApp.Input is not Expression.List takeList ||
-            takeList.items.Count is not 2)
+            takeList.Items.Count is not 2)
         {
             return null;
         }
 
-        var takeCountExpr = takeList.items[0];
+        var takeCountExpr = takeList.Items[0];
 
-        var sourceExpr = takeList.items[1];
+        var sourceExpr = takeList.Items[1];
 
         return (takeCountExpr, sourceExpr);
     }
 
-    private static BigInteger? TryParse_IndependentSignedIntegerRelaxed(Expression expression)
+    private static BigInteger? TryParse_IndependentSignedIntegerRelaxed(
+        Expression expression,
+        PineVMParseCache parseCache)
     {
-        if (TryEvalIndependent(expression) is not { } value)
+        if (TryEvalIndependent(expression, parseCache) is not { } value)
         {
             return null;
         }
@@ -2201,7 +2341,9 @@ public class PineIRCompiler
         return KernelFunction.SignedIntegerFromValueRelaxed(value);
     }
 
-    private static PineValue? TryEvalIndependent(Expression expression)
+    private static PineValue? TryEvalIndependent(
+        Expression expression,
+        PineVMParseCache parseCache)
     {
         if (expression.ReferencesEnvironment)
         {
@@ -2209,7 +2351,7 @@ public class PineIRCompiler
         }
 
         return
-            CompilePineToDotNet.ReducePineExpression.TryEvaluateExpressionIndependent(expression)
+            ReducePineExpression.TryEvaluateExpressionIndependent(expression, parseCache)
             .IsOkOrNull();
     }
 
@@ -2226,9 +2368,9 @@ public class PineIRCompiler
 
         if (expression is Expression.List list)
         {
-            for (var i = 0; i < list.items.Count; ++i)
+            for (var i = 0; i < list.Items.Count; ++i)
             {
-                if (ExpressionLargeEnoughForCSE(list.items[i]))
+                if (ExpressionLargeEnoughForCSE(list.Items[i]))
                     return true;
             }
         }
