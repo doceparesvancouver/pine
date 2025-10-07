@@ -166,8 +166,38 @@ foldr func acc string =
 
 
 map : (Char -> Char) -> String -> String
-map func string =
-    fromList (List.map func (toList string))
+map func (String charsBytes) =
+    String
+        (charsMap
+            0
+            (Pine_kernel.take [ 0, charsBytes ])
+            func
+            charsBytes
+        )
+
+
+charsMap : Int -> Int -> (Char -> Char) -> Int -> Int
+charsMap offset mappedBytes func charsBytes =
+    let
+        char =
+            Pine_kernel.take
+                [ 4
+                , Pine_kernel.skip [ offset, charsBytes ]
+                ]
+    in
+    if Pine_kernel.equal [ Pine_kernel.length char, 0 ] then
+        mappedBytes
+
+    else
+        let
+            mappedChar =
+                func char
+        in
+        charsMap
+            (Pine_kernel.int_add [ offset, 4 ])
+            (Pine_kernel.concat [ mappedBytes, mappedChar ])
+            func
+            charsBytes
 
 
 filter : (Char -> Bool) -> String -> String
@@ -777,13 +807,23 @@ dropWhileList predicate stringList =
 padLeft : Int -> Char -> String -> String
 padLeft n char ((String charsBytes) as string) =
     let
+        stringBytesLength : Int
+        stringBytesLength =
+            Pine_kernel.length charsBytes
+
         stringLength : Int
         stringLength =
-            length string
+            Pine_kernel.concat
+                [ Pine_kernel.take [ 1, 0 ]
+                , Pine_kernel.bit_shift_right [ 2, Pine_kernel.skip [ 1, stringBytesLength ] ]
+                ]
 
         paddingLength : Int
         paddingLength =
-            Pine_kernel.int_add [ n, -stringLength ]
+            Pine_kernel.int_add
+                [ n
+                , Pine_kernel.int_mul [ stringLength, -1 ]
+                ]
     in
     if Pine_kernel.int_is_sorted_asc [ paddingLength, 0 ] then
         string
@@ -850,7 +890,7 @@ linesHelper currentLineStart currentLines offset charsBytes =
             currentLineLength =
                 Pine_kernel.int_add [ offset, -currentLineStart ]
 
-            currentLineChars : List Char
+            currentLineChars : Int
             currentLineChars =
                 Pine_kernel.take
                     [ currentLineLength
@@ -868,7 +908,7 @@ linesHelper currentLineStart currentLines offset charsBytes =
             currentLineLength =
                 Pine_kernel.int_add [ offset, -currentLineStart ]
 
-            currentLineChars : List Char
+            currentLineChars : Int
             currentLineChars =
                 Pine_kernel.take
                     [ currentLineLength
@@ -1386,9 +1426,9 @@ indices pattern string =
 
 toUpper : String -> String
 toUpper string =
-    fromList (List.map Char.toUpper (toList string))
+    map Char.toUpper string
 
 
 toLower : String -> String
 toLower string =
-    fromList (List.map Char.toLower (toList string))
+    map Char.toLower string

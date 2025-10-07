@@ -3,17 +3,19 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Pine.Core;
 using Pine.Core.CodeAnalysis;
+using Pine.Core.DotNet;
 using Pine.Core.PopularEncodings;
 using Pine.PineVM;
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
-using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
 
 namespace Pine.CompilePineToDotNet;
+
+using CoreSyntaxFactory = Core.DotNet.PineCSharpSyntaxFactory;
 
 public record SyntaxContainerConfig(
     string ContainerTypeName,
@@ -41,7 +43,7 @@ public partial class CompileToCSharp
     {
         var compilationUnitSyntax =
             SyntaxFactory.CompilationUnit()
-                .WithUsings(new SyntaxList<UsingDirectiveSyntax>(compileCSharpClassResult.UsingDirectives))
+                .WithUsings([.. compileCSharpClassResult.UsingDirectives])
                 .WithMembers(
                     SyntaxFactory.List(
                         [.. additionalMembers ?? [], compileCSharpClassResult.ClassDeclarationSyntax]));
@@ -89,6 +91,9 @@ public partial class CompileToCSharp
             .Select(ns => SyntaxFactory.UsingDirective(SyntaxFactory.IdentifierName(ns)))
             .ToImmutableList();
 
+        var declarationSyntaxContext =
+            new DeclarationSyntaxContext(usingDirectives);
+
         MethodDeclarationSyntax memberDeclarationSyntaxForExpression(
             string declarationName,
             BlockSyntax blockSyntax,
@@ -108,7 +113,7 @@ public partial class CompileToCSharp
                 .WithBody(blockSyntax);
         }
 
-        static Result<string, IReadOnlyDictionary<ExpressionUsageAnalysis, CompiledExpressionFunction>> CompileExpressionFunctions(
+        Result<string, IReadOnlyDictionary<ExpressionUsageAnalysis, CompiledExpressionFunction>> CompileExpressionFunctions(
             IReadOnlyCollection<ExpressionUsageAnalysis> expressionsUsagesBeforeOrdering)
         {
             var expressionsUsages =
@@ -221,7 +226,8 @@ public partial class CompileToCSharp
                     var functionEnv =
                         new FunctionCompilationEnv(
                             SelfInterface: functionInterface,
-                            CompilationUnit: compilationUnitEnv);
+                            CompilationUnit: compilationUnitEnv,
+                            declarationSyntaxContext);
 
                     var result =
                         s_compilerCache.CompileToCSharpFunctionBlockSyntax(
@@ -311,7 +317,11 @@ public partial class CompileToCSharp
                 ((string memberName, TypeSyntax typeSyntax, ExpressionSyntax memberDeclaration) commonProps, ValueSyntaxKind syntaxKind)
                     memberDeclarationForValue(PineValue pineValue)
                 {
-                    var valueExpression = CompileToCSharpLiteralExpression(pineValue, specialSyntaxForPineValue);
+                    var valueExpression =
+                    CoreSyntaxFactory.CompileToCSharpLiteralExpression(
+                        pineValue,
+                        specialSyntaxForPineValue,
+                        declarationSyntaxContext: declarationSyntaxContext);
 
                     var memberName = DeclarationNameForValue(pineValue);
 
@@ -344,8 +354,8 @@ public partial class CompileToCSharp
                 var valuesStaticMembers =
                     valuesToDeclare
                     .Select(valueToInclude => (valueToInclude, decl: memberDeclarationForValue(valueToInclude)))
-                    .OrderBy(valueAndMember => valueAndMember.decl.syntaxKind, new CSharpDeclarationOrder.ValueSyntaxKindDeclarationOrder())
-                    .ThenBy(valueAndMember => valueAndMember.valueToInclude, new CSharpDeclarationOrder.ValueDeclarationOrder())
+                    .OrderBy(valueAndMember => valueAndMember.decl.syntaxKind, CSharpDeclarationOrder.ValueSyntaxKindDeclarationOrder.Instance)
+                    .ThenBy(valueAndMember => valueAndMember.valueToInclude, CSharpDeclarationOrder.ValueDeclarationOrder.Instance)
                     .Select(valueAndMember => valueAndMember.decl.commonProps)
                     .ToImmutableList();
 
@@ -758,7 +768,10 @@ public partial class CompileToCSharp
     {
         if (expression is Expression.Literal literalExpr)
         {
-            return CompileToCSharpExpression(literalExpr);
+            return
+                CompileToCSharpExpression(
+                    literalExpr,
+                    environment.FunctionEnvironment.DeclarationSyntaxContext);
         }
 
         if (ExprFunctionCompilationInterface.TryResolveExpressionInFunction(
@@ -771,14 +784,17 @@ public partial class CompileToCSharp
                 specialResolution switch
                 {
                     ExprResolvedInFunction.ExprResolvedToLiteral resolvedAsLiteral =>
-                    CompileToCSharpExpression(Expression.LiteralInstance(resolvedAsLiteral.Value)),
+                    CompileToCSharpExpression(
+                        Expression.LiteralInstance(resolvedAsLiteral.Value),
+                        environment.FunctionEnvironment.DeclarationSyntaxContext),
 
                     ExprResolvedInFunction.ExprResolvedToFunctionParam resolvedToParam =>
                     Result<string, CompiledExpression>.ok(
                         CompiledExpression.WithTypeGenericValue(
-                            PineCSharpSyntaxFactory.BuildCSharpExpressionToGetItemFromPathOrEmptyList(
+                            CoreSyntaxFactory.BuildCSharpExpressionToGetItemFromPathOrEmptyList(
                                 compositionExpr: SyntaxFactory.IdentifierName(resolvedToParam.ParameterName),
-                                path: resolvedToParam.PathFromParam))),
+                                path: resolvedToParam.PathFromParam,
+                                declarationSyntaxContext: DeclarationSyntaxContext.None))),
 
                     _ =>
                     Result<string, CompiledExpression>.err(
@@ -819,7 +835,9 @@ public partial class CompileToCSharp
     {
         if (!listExpression.Items.Any())
             return Result<string, CompiledExpression>.ok(
-                CompiledExpression.WithTypeGenericValue(PineCSharpSyntaxFactory.PineValueEmptyListSyntax));
+                CompiledExpression.WithTypeGenericValue(
+                    CoreSyntaxFactory.PineValueEmptyListSyntax(
+                        environment.FunctionEnvironment.DeclarationSyntaxContext)));
 
         return
             listExpression.Items.Select((itemExpression, itemIndex) =>
@@ -859,14 +877,14 @@ public partial class CompileToCSharp
         Expression.KernelApplication kernelApplicationExpression,
         ExpressionCompilationEnvironment environment)
     {
-        if (!KernelFunctionsInfo.Value.TryGetValue(kernelApplicationExpression.Function,
+        if (!PineKernelFunctions.KernelFunctionsInfo.Value.TryGetValue(kernelApplicationExpression.Function,
               out var kernelFunctionInfo))
         {
             return
                 Result<string, CompiledExpression>.err(
                     "Kernel function name " + kernelApplicationExpression.Function + " does not match any of the " +
-                    KernelFunctionsInfo.Value.Count + " known names: " +
-                    string.Join(", ", KernelFunctionsInfo.Value.Keys));
+                    PineKernelFunctions.KernelFunctionsInfo.Value.Count + " known names: " +
+                    string.Join(", ", PineKernelFunctions.KernelFunctionsInfo.Value.Keys));
         }
 
         return
@@ -877,7 +895,7 @@ public partial class CompileToCSharp
     }
 
     private static Result<string, CompiledExpression> CompileKernelFunctionApplicationToCSharpExpression(
-        KernelFunctionInfo kernelFunctionInfo,
+        PineKernelFunctions.KernelFunctionInfo kernelFunctionInfo,
         Expression kernelApplicationArgumentExpression,
         ExpressionCompilationEnvironment environment)
     {
@@ -906,11 +924,6 @@ public partial class CompileToCSharp
                                     SyntaxKind.SimpleMemberAccessExpression,
                                     SyntaxFactory.IdentifierName("PineValue"),
                                     SyntaxFactory.IdentifierName("EmptyList"))))));
-        }
-
-        if (kernelFunctionInfo.TryInline?.Invoke(kernelApplicationArgumentExpression, environment) is { } inlineNotNull)
-        {
-            return inlineNotNull;
         }
 
         if (staticallyKnownArgumentsList is not null)
@@ -945,13 +958,13 @@ public partial class CompileToCSharp
                                 environment,
                                 argumentsCs =>
                                 {
-                                    var plainInvocationSyntax = specializedImpl.CompileInvocation(argumentsCs);
+                                    var plainInvocationSyntax =
+                                    specializedImpl.CompileInvocation(
+                                        argumentsCs,
+                                        environment.FunctionEnvironment.DeclarationSyntaxContext);
 
                                     return
                                     CompiledExpression.WithTypeGenericValue(
-                                        specializedImpl.ReturnType.IsInstanceOfResult ?
-                                        wrapInvocationInWithDefault(plainInvocationSyntax)
-                                        :
                                         plainInvocationSyntax,
                                         aggregateLetBindings,
                                         aggregateDependencies);
@@ -971,7 +984,11 @@ public partial class CompileToCSharp
                 environment,
                 createLetBindingsForCse: false)
             .Map(compiledArgument =>
-            compiledArgument.Map(environment, argumentCs => kernelFunctionInfo.CompileGenericInvocation(argumentCs))
+            compiledArgument
+            .Map(environment, argumentCs =>
+            kernelFunctionInfo.CompileGenericInvocation(
+                argumentCs,
+                environment.FunctionEnvironment.DeclarationSyntaxContext))
             .MergeBindings(compiledArgument.LetBindings));
     }
 
@@ -1176,10 +1193,11 @@ public partial class CompileToCSharp
                         ": " + err +
                         " - expressionValue is " + PineVM.PineVM.DescribeValueForErrorMessage(innerExpressionValue);
 
-                        var throwSyntax = PineCSharpSyntaxFactory.ThrowParseExpressionException(
+                        var throwSyntax = CoreSyntaxFactory.ThrowParseExpressionException(
                             SyntaxFactory.LiteralExpression(
                                 SyntaxKind.StringLiteralExpression,
-                                SyntaxFactory.Literal(messageTitle)));
+                                SyntaxFactory.Literal(messageTitle)),
+                            declarationSyntaxContext: environment.FunctionEnvironment.DeclarationSyntaxContext);
 
                         return
                         (Result<string, CompiledExpression>)
@@ -1486,11 +1504,13 @@ public partial class CompileToCSharp
     }
 
     public static Result<string, CompiledExpression> CompileToCSharpExpression(
-        Expression.Literal literalExpression)
+        Expression.Literal literalExpression,
+        DeclarationSyntaxContext declarationSyntaxContext)
     {
         if (literalExpression.Value == PineValue.EmptyList)
             return Result<string, CompiledExpression>.ok(
-                CompiledExpression.WithTypeGenericValue(PineCSharpSyntaxFactory.PineValueEmptyListSyntax));
+                CompiledExpression.WithTypeGenericValue(
+                    CoreSyntaxFactory.PineValueEmptyListSyntax(declarationSyntaxContext)));
 
         return
             Result<string, CompiledExpression>.ok(
@@ -1517,182 +1537,6 @@ public partial class CompileToCSharp
             compiledExpr.MapSyntax(s => s.InsertTriviaBefore(
                 SyntaxFactory.Comment("/*\n" + stringTagExpression.Tag + "\n*/"),
                 SyntaxFactory.TriviaList())));
-    }
-
-    public abstract record ValueSyntaxKind
-    {
-        public record AsSignedInteger(long Value)
-            : ValueSyntaxKind;
-
-        public record AsListOfSignedIntegers(IReadOnlyList<long> Values)
-            : ValueSyntaxKind;
-
-        public record AsString(string Value)
-            : ValueSyntaxKind;
-
-        public record Other
-            : ValueSyntaxKind;
-    }
-
-    public static (ExpressionSyntax exprSyntax, ValueSyntaxKind syntaxKind) CompileToCSharpLiteralExpression(
-        PineValue pineValue,
-        Func<PineValue, ExpressionSyntax?> overrideDefaultExpression)
-    {
-        (ExpressionSyntax, ValueSyntaxKind) continueCompile(PineValue pineValue) =>
-            overrideDefaultExpression(pineValue) is { } fromOverride ?
-            (fromOverride, new ValueSyntaxKind.Other())
-            :
-            CompileToCSharpLiteralExpression(pineValue, overrideDefaultExpression);
-
-        if (pineValue == PineValue.EmptyList)
-            return (PineCSharpSyntaxFactory.PineValueEmptyListSyntax, new ValueSyntaxKind.Other());
-
-        static long? attemptMapToSignedInteger(PineValue pineValue)
-        {
-            if (IntegerEncoding.ParseSignedIntegerStrict(pineValue) is Result<string, BigInteger>.Ok okInteger &&
-                IntegerEncoding.EncodeSignedInteger(okInteger.Value) == pineValue &&
-                okInteger.Value < long.MaxValue && long.MinValue < okInteger.Value)
-                return (long)okInteger.Value;
-
-            return null;
-        }
-
-        static ExpressionSyntax ExpressionSyntaxForSignedInt(long asInt64)
-        {
-            return
-                SyntaxFactory.InvocationExpression(
-                    SyntaxFactory.MemberAccessExpression(
-                        SyntaxKind.SimpleMemberAccessExpression,
-                        SyntaxFactory.IdentifierName(nameof(IntegerEncoding)),
-                        SyntaxFactory.IdentifierName(nameof(IntegerEncoding.EncodeSignedInteger))))
-                .WithArgumentList(
-                SyntaxFactory.ArgumentList(
-                    SyntaxFactory.SingletonSeparatedList(
-                        SyntaxFactory.Argument(
-                            PineCSharpSyntaxFactory.ExpressionSyntaxForIntegerLiteral(asInt64)))));
-        }
-
-        if (attemptMapToSignedInteger(pineValue) is { } asInt64)
-        {
-            return (ExpressionSyntaxForSignedInt(asInt64), new ValueSyntaxKind.AsSignedInteger(asInt64));
-        }
-
-        if (pineValue is PineValue.ListValue list)
-        {
-            var asIntegers =
-                list.Items
-                .ToArray()
-                .Select(attemptMapToSignedInteger)
-                .WhereHasValue()
-                .ToImmutableArray();
-
-            if (asIntegers.Length == list.Items.Length)
-            {
-                return
-                    (SyntaxFactory.InvocationExpression(
-                        SyntaxFactory.MemberAccessExpression(
-                            SyntaxKind.SimpleMemberAccessExpression,
-                            SyntaxFactory.IdentifierName("PineValue"),
-                            SyntaxFactory.IdentifierName("List")))
-                    .WithArgumentList(
-                        SyntaxFactory.ArgumentList(
-                            SyntaxFactory.SingletonSeparatedList(
-                                SyntaxFactory.Argument(
-                                    SyntaxFactory.CollectionExpression(
-                                        SyntaxFactory.SeparatedList<CollectionElementSyntax>(
-                                            asIntegers
-                                            .Select(item => SyntaxFactory.ExpressionElement(ExpressionSyntaxForSignedInt(item))))))))),
-                                            new ValueSyntaxKind.AsListOfSignedIntegers(asIntegers));
-            }
-        }
-
-        if (StringEncoding.StringFromValue(pineValue) is Result<string, string>.Ok okString)
-        {
-            return
-                (SyntaxFactory.InvocationExpression(
-                    SyntaxFactory.MemberAccessExpression(
-                        SyntaxKind.SimpleMemberAccessExpression,
-                        SyntaxFactory.IdentifierName(nameof(StringEncoding)),
-                        SyntaxFactory.IdentifierName(nameof(StringEncoding.ValueFromString))))
-                .WithArgumentList(
-                    SyntaxFactory.ArgumentList(
-                        SyntaxFactory.SingletonSeparatedList(
-                            SyntaxFactory.Argument(
-                                SyntaxFactory.LiteralExpression(
-                                    SyntaxKind.StringLiteralExpression,
-                                    SyntaxFactory.Literal(okString.Value)))))),
-                                    new ValueSyntaxKind.AsString(okString.Value));
-
-        }
-
-        ExpressionSyntax defaultRepresentationOfBlob(ReadOnlyMemory<byte> blob)
-        {
-            var bytesIntegers =
-                blob
-                .ToArray()
-                .Select(b => PineCSharpSyntaxFactory.ExpressionSyntaxForIntegerLiteral(b));
-
-            return
-                SyntaxFactory.InvocationExpression(
-                    SyntaxFactory.MemberAccessExpression(
-                        SyntaxKind.SimpleMemberAccessExpression,
-                        SyntaxFactory.IdentifierName("PineValue"),
-                        SyntaxFactory.IdentifierName("Blob")))
-                .WithArgumentList(
-                    SyntaxFactory.ArgumentList(
-                        SyntaxFactory.SingletonSeparatedList(
-                            SyntaxFactory.Argument(
-                                SyntaxFactory.CastExpression(
-                                    SyntaxFactory.ArrayType(
-                                        SyntaxFactory.PredefinedType(SyntaxFactory.Token(SyntaxKind.ByteKeyword)))
-                                    .WithRankSpecifiers(
-                                        SyntaxFactory.SingletonList(
-                                            SyntaxFactory.ArrayRankSpecifier(
-                                                SyntaxFactory.SingletonSeparatedList<ExpressionSyntax>(
-                                                    SyntaxFactory.OmittedArraySizeExpression())))),
-                                    SyntaxFactory.CollectionExpression(
-                                        SyntaxFactory.SeparatedList<CollectionElementSyntax>(
-                                            bytesIntegers.Select(SyntaxFactory.ExpressionElement))))
-                                ))));
-        }
-
-        ExpressionSyntax defaultRepresentationOfList(ReadOnlyMemory<PineValue> list)
-        {
-            var itemSyntaxes =
-                list
-                .ToArray()
-                .Select(item => continueCompile(item).Item1).ToImmutableList();
-
-            return
-                SyntaxFactory.InvocationExpression(
-                    SyntaxFactory.MemberAccessExpression(
-                        SyntaxKind.SimpleMemberAccessExpression,
-                        SyntaxFactory.IdentifierName("PineValue"),
-                        SyntaxFactory.IdentifierName("List")))
-                .WithArgumentList(
-                    SyntaxFactory.ArgumentList(
-                        SyntaxFactory.SingletonSeparatedList(
-                            SyntaxFactory.Argument(
-                                SyntaxFactory.CollectionExpression(
-                                    SyntaxFactory.SeparatedList<CollectionElementSyntax>(
-                                        itemSyntaxes
-                                        .Select(SyntaxFactory.ExpressionElement)))
-                                ))));
-        }
-
-        return pineValue switch
-        {
-            PineValue.BlobValue blobValue =>
-            (defaultRepresentationOfBlob(blobValue.Bytes),
-            new ValueSyntaxKind.Other()),
-
-            PineValue.ListValue listValue =>
-            (defaultRepresentationOfList(listValue.Items),
-            new ValueSyntaxKind.Other()),
-
-            _ =>
-            throw new Exception("Unknown value type: " + pineValue.GetType().FullName)
-        };
     }
 
     private static IEnumerable<PineValue> EnumerateAllLiterals(Expression expression) =>

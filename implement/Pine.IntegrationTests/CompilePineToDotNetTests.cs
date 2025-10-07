@@ -6,6 +6,7 @@ using Pine.CompilePineToDotNet;
 using Pine.Core;
 using Pine.Core.Addressing;
 using Pine.Core.CodeAnalysis;
+using Pine.Core.DotNet;
 using Pine.Core.PopularEncodings;
 using Pine.Elm;
 using System.Collections.Generic;
@@ -87,6 +88,144 @@ public class CompilePineToDotNetTests
         syntax.ToFullString().Should().Be("System.Collections.Generic.IReadOnlyDictionary<Pine.Core.PineValue,System.String>");
     }
 
+    [Fact]
+    public void Test_TypeSyntaxFromType_with_using_alias()
+    {
+        // Create a using alias: using MyDict = System.Collections.Generic.Dictionary<string, int>;
+        var usingAlias =
+            SyntaxFactory.UsingDirective(
+                alias: SyntaxFactory.NameEquals(SyntaxFactory.IdentifierName("MyDict")),
+                name: SyntaxFactory.ParseName("System.Collections.Generic.Dictionary"));
+
+        var context = new DeclarationSyntaxContext([usingAlias]);
+
+        var syntax = CompileTypeSyntax.TypeSyntaxFromType(
+            typeof(Dictionary<string, int>),
+            context);
+
+        syntax.ToFullString().Should().Be("MyDict<System.String,System.Int32>");
+    }
+
+    [Fact]
+    public void Test_TypeSyntaxFromType_with_current_namespace_shortening()
+    {
+        var context =
+            new DeclarationSyntaxContext(
+                UsingDirectives: [],
+                CurrentNamespace: "Pine.Core");
+
+        var syntax = CompileTypeSyntax.TypeSyntaxFromType(
+            typeof(PineValue),
+            context);
+
+        syntax.ToFullString().Should().Be("PineValue");
+    }
+
+    [Fact]
+    public void Test_TypeSyntaxFromType_with_current_namespace_partial_shortening()
+    {
+        var context =
+            new DeclarationSyntaxContext(
+                UsingDirectives: [],
+                CurrentNamespace: "Pine");
+
+        var syntax =
+            CompileTypeSyntax.TypeSyntaxFromType(
+                typeof(PineValue),
+                context);
+
+        syntax.ToFullString().Should().Be("Core.PineValue");
+    }
+
+    [Fact]
+    public void Test_TypeSyntaxFromType_with_no_shortening_when_different_namespace()
+    {
+        var context =
+            new DeclarationSyntaxContext(
+                UsingDirectives: [],
+                CurrentNamespace: "SomeOther.Namespace");
+
+        var syntax = CompileTypeSyntax.TypeSyntaxFromType(
+            typeof(PineValue),
+            context);
+
+        syntax.ToFullString().Should().Be("Pine.Core.PineValue");
+    }
+
+    [Fact]
+    public void Test_TypeSyntaxFromType_using_directive_takes_precedence_over_namespace()
+    {
+        var usingDirective =
+            SyntaxFactory.UsingDirective(
+                SyntaxFactory.ParseName("Pine.Core"));
+
+        var context =
+            new DeclarationSyntaxContext(
+                UsingDirectives: [usingDirective],
+                CurrentNamespace: "DifferentNamespace");
+
+        var syntax = CompileTypeSyntax.TypeSyntaxFromType(
+            typeof(PineValue),
+            context);
+
+        syntax.ToFullString().Should().Be("PineValue");
+    }
+
+    [Fact]
+    public void Test_TypeSyntaxFromType_generic_type_with_namespace_shortening()
+    {
+        var context =
+            new DeclarationSyntaxContext(
+                UsingDirectives: [],
+                CurrentNamespace: "Pine.Core");
+
+        var syntax = CompileTypeSyntax.TypeSyntaxFromType(
+            typeof(Result<string, PineValue>),
+            context);
+
+        syntax.ToFullString().Should().Be("Result<System.String,PineValue>");
+    }
+
+    [Fact]
+    public void Test_TypeSyntaxFromType_backwards_compatibility()
+    {
+        // Test that the old method signature still works
+        var syntax =
+            CompileTypeSyntax.TypeSyntaxFromType(
+                typeof(PineValue),
+                usings: []);
+
+        syntax.ToFullString().Should().Be("Pine.Core.PineValue");
+    }
+
+    [Fact]
+    public void Test_ShortestRelativeNamespace_with_current_namespace_shortening()
+    {
+        var context =
+            new DeclarationSyntaxContext(
+                UsingDirectives: [],
+                CurrentNamespace: "Pine.Core");
+
+        var result =
+            CompileTypeSyntax.ShortestRelativeNamespace(
+                "Pine.Core.CodeAnalysis.SomeType",
+                context);
+
+        result.Should().BeEquivalentTo(["CodeAnalysis", "SomeType"]);
+    }
+
+    [Fact]
+    public void Test_ShortestRelativeNamespace_backwards_compatibility()
+    {
+        // Test that the old method signature still works
+        var result =
+            CompileTypeSyntax.ShortestRelativeNamespace(
+                "Pine.Core",
+                usings: []);
+
+        result.Should().BeEquivalentTo(["Pine", "Core"]);
+    }
+
     [Fact(Skip = "Inlining disabled for head")]
     public void Test_compile_specialized_for_kernel_head()
     {
@@ -104,7 +243,8 @@ public class CompilePineToDotNetTests
                         ArgumentEvalGenericName: "eval"),
                     CompilationUnit: new CompilationUnitEnv(
                         AvailableExpr: ImmutableDictionary<Expression, CompilationUnitEnvExprEntry>.Empty,
-                        DefaultInterface: new ExprFunctionCompilationInterface(EnvItemsParamNames: [], ArgumentEvalGenericName: "eval"))));
+                        DefaultInterface: new ExprFunctionCompilationInterface(EnvItemsParamNames: [], ArgumentEvalGenericName: "eval")),
+                    DeclarationSyntaxContext: new DeclarationSyntaxContext([])));
 
         var expectedSyntaxText = """
             environment switch
@@ -222,7 +362,7 @@ public class CompilePineToDotNetTests
 
         foreach (var (expression, expected) in testCases)
         {
-            var result = CodeAnalysis.TryParseExpressionAsIndexPathFromEnv(expression);
+            var result = Core.CodeAnalysis.CodeAnalysis.TryParseExpressionAsIndexPathFromEnv(expression);
 
             result.Should().Be(expected);
         }
@@ -374,24 +514,19 @@ public class CompilePineToDotNetTests
                     {
                         var env_1 =
                             KernelFunction.head(
-                                KernelFunction.skip(
-                                    1,
-                                    env));
+                                KernelFunction.skip(1, env));
 
                         var env_1_0 =
-                            KernelFunction.head(
-                                env_1);
+                            KernelFunction.head(env_1);
 
-                        return simpleFunction_uparam(
-                                env_1_0);
+                        return simpleFunction_uparam(env_1_0);
                     }
 
 
                     public static PineValue simpleFunction_uparam(PineValue env_1_0)
                     {
                         var env_1_0_as_int =
-                            KernelFunction.SignedIntegerFromValueRelaxed(
-                                env_1_0);
+                            KernelFunction.SignedIntegerFromValueRelaxed(env_1_0);
 
                         var stack_3_as_int =
                             env_1_0_as_int + 1L;
@@ -401,8 +536,8 @@ public class CompilePineToDotNetTests
 
                         if (stack_3_as_int is { } stack_3_as_int_not_null)
                         {
-                            stack_3 = IntegerEncoding.EncodeSignedInteger(
-                                stack_3_as_int_not_null);
+                            stack_3 =
+                                IntegerEncoding.EncodeSignedInteger(stack_3_as_int_not_null);
                         }
 
                         return stack_3;
@@ -440,24 +575,19 @@ public class CompilePineToDotNetTests
                     {
                         var env_1 =
                             KernelFunction.head(
-                                KernelFunction.skip(
-                                    1,
-                                    env));
+                                KernelFunction.skip(1, env));
 
                         var env_1_0 =
-                            KernelFunction.head(
-                                env_1);
+                            KernelFunction.head(env_1);
 
-                        return simpleFunction_uparam(
-                                env_1_0);
+                        return simpleFunction_uparam(env_1_0);
                     }
 
 
                     public static PineValue simpleFunction_uparam(PineValue env_1_0)
                     {
                         var env_1_0_as_int =
-                            KernelFunction.SignedIntegerFromValueRelaxed(
-                                env_1_0);
+                            KernelFunction.SignedIntegerFromValueRelaxed(env_1_0);
 
                         var stack_3_as_int =
                             env_1_0_as_int * 3L;
@@ -470,8 +600,8 @@ public class CompilePineToDotNetTests
 
                         if (stack_4_as_int is { } stack_4_as_int_not_null)
                         {
-                            stack_4 = IntegerEncoding.EncodeSignedInteger(
-                                stack_4_as_int_not_null);
+                            stack_4 =
+                                IntegerEncoding.EncodeSignedInteger(stack_4_as_int_not_null);
                         }
 
                         return stack_4;
@@ -518,7 +648,8 @@ public class CompilePineToDotNetTests
                         containerConfig:
                         new SyntaxContainerConfig(
                             ContainerTypeName: "Common",
-                            DictionaryMemberName: ""));
+                            DictionaryMemberName: ""),
+                        CodeAnalysis.CodeAnalysisTestHelper.DeclarationSyntaxContext);
 
                 var compilationUnitSyntax =
                     SyntaxFactory.CompilationUnit()

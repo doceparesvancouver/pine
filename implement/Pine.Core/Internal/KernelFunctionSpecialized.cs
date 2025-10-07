@@ -5,12 +5,50 @@ using System.Numerics;
 
 namespace Pine.Core.Internal;
 
-using static Pine.Core.KernelFunction;
+using static Core.KernelFunction;
 
 #pragma warning disable IDE1006
 
 public static class KernelFunctionSpecialized
 {
+    public static PineValue equal(
+        PineValue left,
+        PineValue right)
+    {
+        return ValueFromBool(left == right);
+    }
+
+    public static bool equal_as_boolean(
+        PineValue left,
+        PineValue right)
+    {
+        return left == right;
+    }
+
+    public static int length_as_int(PineValue value)
+    {
+        if (value is PineValue.ListValue listValue)
+        {
+            return listValue.Items.Length;
+        }
+
+        if (value is PineValue.BlobValue blobValue)
+        {
+            return blobValue.Bytes.Length;
+        }
+
+        throw new NotImplementedException(
+            "Unexpected value type: " + value.GetType().FullName);
+    }
+
+    public static PineValue skip(PineValue countValue, PineValue value)
+    {
+        if (SignedIntegerFromValueRelaxed(countValue) is not { } count)
+            return PineValue.EmptyList;
+
+        return skip(count, value);
+    }
+
     public static PineValue skip(BigInteger count, PineValue value)
     {
         if (count <= 0)
@@ -42,6 +80,14 @@ public static class KernelFunctionSpecialized
 
         throw new NotImplementedException(
             "Unexpected value type: " + value.GetType().FullName);
+    }
+
+    public static PineValue take(PineValue countValue, PineValue value)
+    {
+        if (SignedIntegerFromValueRelaxed(countValue) is not { } count)
+            return PineValue.EmptyList;
+
+        return take(count, value);
     }
 
     public static PineValue take(BigInteger count, PineValue value)
@@ -79,49 +125,6 @@ public static class KernelFunctionSpecialized
                 return PineValue.EmptyBlob;
 
             return PineValue.Blob(blobValue.Bytes[..(int)count]);
-        }
-
-        throw new NotImplementedException(
-            "Unexpected value type: " + value.GetType().FullName);
-    }
-
-    public static PineValue takeLast(
-        int count,
-        PineValue value)
-    {
-        if (value is PineValue.ListValue listValue)
-        {
-            var listItems = listValue.Items.Span;
-
-            if (listItems.Length <= count)
-                return value;
-
-            if (count <= 0)
-                return PineValue.EmptyList;
-
-            var resultingCount =
-                count <= listItems.Length
-                ?
-                count
-                :
-                listItems.Length;
-
-            var taken = new PineValue[resultingCount];
-
-            listItems[^resultingCount..].CopyTo(taken);
-
-            return PineValue.List(taken);
-        }
-
-        if (value is PineValue.BlobValue blobValue)
-        {
-            if (blobValue.Bytes.Length <= count)
-                return value;
-
-            if (count <= 0)
-                return PineValue.EmptyBlob;
-
-            return PineValue.Blob(blobValue.Bytes[^count..]);
         }
 
         throw new NotImplementedException(
@@ -244,6 +247,14 @@ public static class KernelFunctionSpecialized
         return int_add(intA, intB);
     }
 
+    public static PineValue int_add(BigInteger summandA, PineValue summandBValue)
+    {
+        if (SignedIntegerFromValueRelaxed(summandBValue) is not { } intValue)
+            return PineValue.EmptyList;
+
+        return int_add(summandA, intValue);
+    }
+
     public static PineValue int_add(BigInteger summandA, BigInteger summandB) =>
         IntegerEncoding.EncodeSignedInteger(summandA + summandB);
 
@@ -258,10 +269,127 @@ public static class KernelFunctionSpecialized
         return int_mul(intA, intB);
     }
 
+    public static PineValue int_mul(BigInteger factorA, PineValue factorBValue)
+    {
+        if (SignedIntegerFromValueRelaxed(factorBValue) is not { } intValue)
+            return PineValue.EmptyList;
+
+        return int_mul(factorA, intValue);
+    }
+
     public static PineValue int_mul(BigInteger factorA, BigInteger factorB) =>
         IntegerEncoding.EncodeSignedInteger(factorA * factorB);
 
-    public static PineValue bit_and_binary(
+    public static PineValue int_mul(BigInteger factorA, BigInteger factorB, BigInteger factorC) =>
+        IntegerEncoding.EncodeSignedInteger(factorA * factorB * factorC);
+
+    public static PineValue int_mul(PineValue factorA, PineValue factorB, BigInteger factorC)
+    {
+        if (SignedIntegerFromValueRelaxed(factorA) is not { } intA)
+            return PineValue.EmptyList;
+
+        if (SignedIntegerFromValueRelaxed(factorB) is not { } intB)
+            return PineValue.EmptyList;
+
+        return int_mul(intA, intB, factorC);
+    }
+
+    public static PineValue int_is_sorted_asc(
+        PineValue left,
+        PineValue right)
+    {
+        if (SignedIntegerFromValueRelaxed(left) is not { } leftInt)
+        {
+            return PineValue.EmptyList;
+        }
+
+        if (SignedIntegerFromValueRelaxed(right) is not { } rightInt)
+        {
+            return PineValue.EmptyList;
+        }
+
+        return
+            ValueFromBool(leftInt <= rightInt);
+    }
+
+    public static PineValue int_is_sorted_asc(
+        BigInteger left,
+        PineValue middle,
+        BigInteger right)
+    {
+        if (SignedIntegerFromValueRelaxed(middle) is not { } middleInt)
+        {
+            return PineValue.EmptyList;
+        }
+
+        return ValueFromBool(left <= middleInt && middleInt <= right);
+    }
+
+    public static PineValue int_is_sorted_asc(
+        BigInteger left,
+        BigInteger middle,
+        BigInteger right)
+    {
+        return ValueFromBool(left <= middle && middle <= right);
+    }
+
+    public static bool int_is_sorted_asc_as_boolean(
+        PineValue left,
+        PineValue right)
+    {
+        // Return type: Would value equal the canonical 'True' value if it were returned?
+
+        if (SignedIntegerFromValueRelaxed(left) is not { } leftInt)
+        {
+            return false;
+        }
+
+        if (SignedIntegerFromValueRelaxed(right) is not { } rightInt)
+        {
+            return false;
+        }
+
+        return leftInt <= rightInt;
+    }
+
+    public static bool int_is_sorted_asc_as_boolean(
+        BigInteger left,
+        PineValue right)
+    {
+        // Return type: Would value equal the canonical 'True' value if it were returned?
+
+        if (SignedIntegerFromValueRelaxed(right) is not { } rightInt)
+        {
+            return false;
+        }
+
+        return left <= rightInt;
+    }
+
+    public static bool int_is_sorted_asc_as_boolean(
+        PineValue left,
+        BigInteger right)
+    {
+        // Return type: Would value equal the canonical 'True' value if it were returned?
+
+        if (SignedIntegerFromValueRelaxed(left) is not { } leftInt)
+        {
+            return false;
+        }
+
+        return leftInt <= right;
+    }
+
+    public static bool int_is_sorted_asc_as_boolean(
+        BigInteger left,
+        BigInteger middle,
+        BigInteger right)
+    {
+        // Return type: Would value equal the canonical 'True' value if it were returned?
+        return left <= middle && middle <= right;
+    }
+
+    public static PineValue bit_and(
         PineValue left,
         PineValue right)
     {
@@ -300,7 +428,7 @@ public static class KernelFunctionSpecialized
         return PineValue.Blob(resultArray);
     }
 
-    public static PineValue bit_or_binary(
+    public static PineValue bit_or(
         PineValue left,
         PineValue right)
     {
@@ -352,7 +480,7 @@ public static class KernelFunctionSpecialized
         return PineValue.Blob(resultArray);
     }
 
-    public static PineValue bit_xor_binary(
+    public static PineValue bit_xor(
         PineValue left,
         PineValue right)
     {
@@ -405,8 +533,13 @@ public static class KernelFunctionSpecialized
 
     public static PineValue bit_shift_left(
         BigInteger shiftCount,
-        PineValue.BlobValue blobValue)
+        PineValue value)
     {
+        if (value is not PineValue.BlobValue blobValue)
+        {
+            return PineValue.EmptyList;
+        }
+
         var offsetBytes = (int)(shiftCount / 8);
         var offsetBits = (int)(shiftCount % 8);
 
@@ -432,8 +565,13 @@ public static class KernelFunctionSpecialized
 
     public static PineValue bit_shift_right(
         BigInteger shiftCount,
-        PineValue.BlobValue blobValue)
+        PineValue value)
     {
+        if (value is not PineValue.BlobValue blobValue)
+        {
+            return PineValue.EmptyList;
+        }
+
         var offsetBytes = (int)(shiftCount / 8);
         var offsetBits = (int)(shiftCount % 8);
 

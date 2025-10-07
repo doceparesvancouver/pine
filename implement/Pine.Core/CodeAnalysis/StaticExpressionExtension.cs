@@ -30,7 +30,8 @@ public static class StaticExpressionExtension
     /// <c>f param_1_0 param_1_2 = ...</c>, ensuring deterministic naming and ordering across builds and platforms.
     /// </remarks>
     public static IReadOnlyList<IReadOnlyList<int>> ImplicitFunctionParameterList<TFunctionName>(
-        this StaticExpression<TFunctionName> functionBody)
+        this StaticExpression<TFunctionName> functionBody,
+        PineValueClass ignoreDeterminedByEnv)
     {
         var collectedPaths = new HashSet<IReadOnlyList<int>>(IntPathEqualityComparer.Instance);
 
@@ -40,6 +41,12 @@ public static class StaticExpressionExtension
                 expr,
                 pathEndExpression: StaticExpression<TFunctionName>.EnvironmentInstance) is { } path)
             {
+                if (ignoreDeterminedByEnv.TryGetValue(path) is not null)
+                {
+                    // This path is already determined by the environment; ignore it.
+                    return true;
+                }
+
                 collectedPaths.Add(path);
 
                 // We found a concrete path endpoint; no need to traverse below this node.
@@ -549,5 +556,41 @@ public static class StaticExpressionExtension
         }
 
         return (current, [.. path.Skip(currentIndex)]);
+    }
+
+    public static IEnumerable<(IReadOnlyList<int> pathInSubexpr, StaticExpression<TFunctionName> subexpr)>
+        InterpretAsPathReversed<TFunctionName>(StaticExpression<TFunctionName> expression)
+    {
+        var pathSegments = new List<int>();
+
+        var currentExpr = expression;
+
+        while (currentExpr is StaticExpression<TFunctionName>.KernelApplication currentKernelApp)
+        {
+            if (currentKernelApp.Function is not nameof(KernelFunction.head))
+                break;
+
+            var currentOffset = 0;
+
+            currentExpr = currentKernelApp.Input;
+
+            if (currentExpr is StaticExpression<TFunctionName>.KernelApplication inputKernelApp &&
+                inputKernelApp.Function is nameof(KernelFunction.skip) &&
+                inputKernelApp.Input is StaticExpression<TFunctionName>.List skipInputList &&
+                skipInputList.Items.Count is 2)
+            {
+                if (skipInputList.Items[0] is StaticExpression<TFunctionName>.Literal skipCountLiteral &&
+                    KernelFunction.SignedIntegerFromValueRelaxed(skipCountLiteral.Value) is { } skipCount)
+                {
+                    currentOffset = (int)skipCount;
+
+                    currentExpr = skipInputList.Items[1];
+                }
+            }
+
+            pathSegments.Insert(0, currentOffset);
+
+            yield return (pathSegments.ToArray(), currentExpr);
+        }
     }
 }

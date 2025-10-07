@@ -1,5 +1,6 @@
 using Pine.Core;
 using Pine.Core.CodeAnalysis;
+using Pine.Core.DotNet;
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
@@ -9,7 +10,8 @@ namespace Pine.CompilePineToDotNet;
 
 public record FunctionCompilationEnv(
     ExprFunctionCompilationInterface SelfInterface,
-    CompilationUnitEnv CompilationUnit)
+    CompilationUnitEnv CompilationUnit,
+    DeclarationSyntaxContext DeclarationSyntaxContext)
 {
     public virtual bool Equals(FunctionCompilationEnv? other)
     {

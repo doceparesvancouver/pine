@@ -75,7 +75,7 @@ public record NamesFromCompiledEnv
                 // Attempt to see if the declaration encodes (or references) a function whose body is directly an environment function.
                 if (ElmInteractiveEnvironment.ParseFunctionRecordFromValueTagged(decl.Value, parseCache).IsOkOrNull() is { } functionRecord)
                 {
-                    if (BuildApplicationFromFunctionRecord(functionRecord, parseCache) is { } found)
+                    if (BuildApplicationFromFunctionRecord(functionRecord, arguments: [], parseCache) is { } found)
                     {
                         (namedValue, _, envClass) = found;
                     }
@@ -109,8 +109,24 @@ public record NamesFromCompiledEnv
     /// </summary>
     public static (PineValue encodedExpr, Expression expr, PineValueClass envValueClass) BuildApplicationFromFunctionRecord(
         ElmInteractiveEnvironment.FunctionRecord functionRecord,
+        IReadOnlyList<PineValue> arguments,
         PineVMParseCache parseCache)
     {
+        var outerEnvClass =
+            PineValueClass.Create(
+                [
+                 ..functionRecord.EnvFunctions.ToArray()
+                     .Select((envFuncValue, index) =>
+                     new KeyValuePair<IReadOnlyList<int>, PineValue>(
+                         [0, index],
+                         envFuncValue)),
+
+                 ..arguments.Select((argValue, argIndex) =>
+                     new KeyValuePair<IReadOnlyList<int>, PineValue>(
+                         [1, argIndex],
+                         argValue)),
+                 ]);
+
         if (functionRecord.InnerFunction is Expression.ParseAndEval innerParseAndEval)
         {
             // Which env function is the entry pointing to?
@@ -123,19 +139,18 @@ public record NamesFromCompiledEnv
                 {
                     var namedValue = functionRecord.EnvFunctions.Span[bodyExprPath.Path[1]];
 
-                    var envClass =
-                        PineValueClass.Create(
-                            [
-                            ..functionRecord.EnvFunctions.ToArray()
-                             .Select((envFuncValue, index) =>
-                             new KeyValuePair<IReadOnlyList<int>, PineValue>(
-                                 [0, index],
-                                 envFuncValue))
-                             ]);
+                    var innerEnvClass =
+                        PineValueClass.MapValueClass(outerEnvClass, innerParseAndEval.Environment);
+
+                    if (innerEnvClass is null)
+                    {
+                        throw new System.NotImplementedException(
+                            "Failed to map outer environment class to inner environment.");
+                    }
 
                     if (parseCache.ParseExpression(namedValue).IsOkOrNull() is { } expr)
                     {
-                        return (namedValue, expr, envClass);
+                        return (namedValue, expr, innerEnvClass);
                     }
                 }
             }
@@ -144,16 +159,7 @@ public record NamesFromCompiledEnv
         {
             var innerFunctionEncoded = ExpressionEncoding.EncodeExpressionAsValue(functionRecord.InnerFunction);
 
-            var envClass = PineValueClass.Create(
-                 [
-                 ..functionRecord.EnvFunctions.ToArray()
-                         .Select((envFuncValue, index) =>
-                         new KeyValuePair<IReadOnlyList<int>, PineValue>(
-                             [0, index],
-                             envFuncValue))
-                 ]);
-
-            return (innerFunctionEncoded, functionRecord.InnerFunction, envClass);
+            return (innerFunctionEncoded, functionRecord.InnerFunction, outerEnvClass);
         }
     }
 
@@ -174,7 +180,7 @@ public record NamesFromCompiledEnv
     /// The first (most specific) matching fully qualified name if a match is found; otherwise <c>null</c>.
     /// Specificity is determined via <see cref="PineValueClassSpecificityComparer"/>.
     /// </returns>
-    public string? NameFromDecl(
+    public DeclQualifiedName? NameFromDecl(
         PineValue pineValue,
         PineValueClass envClass)
     {
@@ -188,7 +194,7 @@ public record NamesFromCompiledEnv
 
             if (matchingClasses.Length > 0)
             {
-                return matchingClasses[0].declName.FullName;
+                return matchingClasses[0].declName;
             }
         }
 

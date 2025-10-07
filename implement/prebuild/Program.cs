@@ -1,5 +1,6 @@
 using Pine;
 using Pine.Core;
+using Pine.Core.CodeAnalysis;
 using Pine.Core.Elm;
 using Pine.Elm;
 using System;
@@ -16,7 +17,7 @@ public class Program
     public const string DestinationDirectory = "./Pine.Core/";
 
     public const string PreviousCompilerFilePath =
-        "./history/2025-09-15-compiler-bundle/elm-syntax-parser-and-compiler.bin.gzip";
+        "./history/2025-09-26-compiler-bundle/elm-syntax-parser-and-compiler.bin.gzip";
 
     public static void Main()
     {
@@ -31,8 +32,30 @@ public class Program
         BuildAndSaveValueDictionary(
             elmCompilers:
             [
-                new KeyValuePair<BlobTreeWithStringPath, PineValue>(elmCompilerValue.sourceFiles, elmCompilerValue.compiled)
+                new KeyValuePair<BlobTreeWithStringPath, PineValue>(
+                    elmCompilerValue.sourceFiles, elmCompilerValue.compiled)
                 ]);
+
+        var parsedEnvironment =
+            ElmInteractiveEnvironment.ParseInteractiveEnvironment(
+                elmCompilerValue.compiled)
+            .Extract(err => throw new Exception(err));
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        Console.WriteLine("Building .NET bundle C# and assembly...");
+
+        Pine.Core.Bundle.BundledPineToDotnet.BuildAndWriteBundleFile(
+            parsedEnvironment,
+            DestinationDirectory,
+            logger: Console.WriteLine,
+            writeCSharpFilesArchive: true);
+
+        clock.Stop();
+
+        Console.WriteLine(
+            "Completed compilation to C# and .NET bundle assembly.dll in " +
+            clock.Elapsed.TotalSeconds.ToString("0.00") + " seconds");
     }
 
     public static void BuildAndSaveValueDictionary(

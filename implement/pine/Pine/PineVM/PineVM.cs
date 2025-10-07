@@ -1,5 +1,6 @@
 using Pine.Core;
 using Pine.Core.CodeAnalysis;
+using Pine.Core.Internal;
 using Pine.Core.PineVM;
 using Pine.Core.PopularEncodings;
 using Pine.Pine.PineVM;
@@ -41,6 +42,12 @@ public class PineVM : IPineVM
 
     private readonly IReadOnlyDictionary<PineValue, Func<EvalExprDelegate, PineValue, Result<string, PineValue>>>? overrideInvocations;
 
+    private readonly IReadOnlyDictionary<PineValue, Func<PineValue, PineValue?>>? _precompiledLeaves;
+
+    private readonly Action<PineValue, PineValue>? _reportEnterPrecompiledLeaf;
+
+    private readonly Action<PineValue, PineValue, PineValue?>? _reportExitPrecompiledLeaf;
+
     public record EvaluationReport(
         PineValue ExpressionValue,
         Expression Expression,
@@ -59,6 +66,9 @@ public class PineVM : IPineVM
         bool disableReductionInCompilation = false,
         bool disablePrecompiled = false,
         bool enableTailRecursionOptimization = false,
+        IReadOnlyDictionary<PineValue, Func<PineValue, PineValue?>>? precompiledLeaves = null,
+        Action<PineValue, PineValue>? reportEnterPrecompiledLeaf = null,
+        Action<PineValue, PineValue, PineValue?>? reportExitPrecompiledLeaf = null,
         IReadOnlyDictionary<PineValue, Func<EvalExprDelegate, PineValue, Result<string, PineValue>>>? overrideInvocations = null,
         IReadOnlyDictionary<PineValue, IReadOnlyList<string>>? expressionsDisplayNames = null)
     {
@@ -73,6 +83,14 @@ public class PineVM : IPineVM
         this.disableReductionInCompilation = disableReductionInCompilation;
         this.disablePrecompiled = disablePrecompiled;
         this.enableTailRecursionOptimization = enableTailRecursionOptimization;
+
+        _precompiledLeaves =
+            precompiledLeaves
+            ??
+            Core.Bundle.BundledPineToDotnet.LoadBundledTask.Result?.BuildDictionary();
+
+        _reportEnterPrecompiledLeaf = reportEnterPrecompiledLeaf;
+        _reportExitPrecompiledLeaf = reportExitPrecompiledLeaf;
 
         this.overrideInvocations = overrideInvocations;
     }
@@ -1222,7 +1240,7 @@ public class PineVM : IPineVM
 
         var stack = new Stack<StackFrame>();
 
-        string? invokePrecompiledOrBuildStackFrame(
+        string? InvokePrecompiledOrBuildStackFrame(
             PineValue? expressionValue,
             Expression expression,
             PineValue environmentValue,
@@ -1284,7 +1302,7 @@ public class PineVM : IPineVM
                             }
 
                             return
-                                invokePrecompiledOrBuildStackFrame(
+                                InvokePrecompiledOrBuildStackFrame(
                                     expressionValue: continueParseAndEval.ExpressionValue,
                                     expression: contParseOk,
                                     environmentValue: continueParseAndEval.EnvironmentValue,
@@ -1322,6 +1340,25 @@ public class PineVM : IPineVM
             }
             else
             {
+                if (_precompiledLeaves is not null && expressionValue is not null)
+                {
+                    if (_precompiledLeaves.TryGetValue(expressionValue, out var computeLeafDelegate))
+                    {
+                        _reportEnterPrecompiledLeaf?.Invoke(expressionValue, environmentValue);
+
+                        var valueComputedInLeaf = computeLeafDelegate(environmentValue);
+
+                        _reportExitPrecompiledLeaf?.Invoke(expressionValue, environmentValue, valueComputedInLeaf);
+
+                        if (valueComputedInLeaf is { } computedValue)
+                        {
+                            currentFrame.PushInstructionResult(computedValue);
+
+                            return null;
+                        }
+                    }
+                }
+
                 buildAndPushStackFrame
                 (
                     expressionValue: expressionValue,
@@ -1504,7 +1541,7 @@ public class PineVM : IPineVM
 
                     if (stepResult is ApplyStepwise.StepResult.Continue cont)
                     {
-                        if (invokePrecompiledOrBuildStackFrame(
+                        if (InvokePrecompiledOrBuildStackFrame(
                             expressionValue: null,
                             expression: cont.Expression,
                             environmentValue: cont.EnvironmentValue,
@@ -1737,12 +1774,8 @@ public class PineVM : IPineVM
 
                             var prevValue = currentFrame.PopTopmostFromStack();
 
-                            PineValue resultValue = PineValue.EmptyList;
-
-                            if (KernelFunction.SignedIntegerFromValueRelaxed(skipCountValue) is { } skipCount)
-                            {
-                                resultValue = KernelFunctionSpecialized.skip(skipCount, prevValue);
-                            }
+                            var resultValue =
+                                KernelFunctionSpecialized.skip(skipCountValue, prevValue);
 
                             currentFrame.PushInstructionResult(resultValue);
 
@@ -1771,12 +1804,8 @@ public class PineVM : IPineVM
 
                             var prevValue = currentFrame.PopTopmostFromStack();
 
-                            PineValue resultValue = PineValue.EmptyList;
-
-                            if (KernelFunction.SignedIntegerFromValueRelaxed(takeCountValue) is { } takeCount)
-                            {
-                                resultValue = KernelFunctionSpecialized.take(takeCount, prevValue);
-                            }
+                            var resultValue =
+                                KernelFunctionSpecialized.take(takeCountValue, prevValue);
 
                             currentFrame.PushInstructionResult(resultValue);
 
@@ -1810,7 +1839,7 @@ public class PineVM : IPineVM
                             var prevValue = currentFrame.PopTopmostFromStack();
 
                             var resultValue =
-                                KernelFunctionSpecialized.takeLast(takeCount, prevValue);
+                                KernelFunctionFused.TakeLast(takeCount: takeCount, prevValue);
 
                             currentFrame.PushInstructionResult(resultValue);
 
@@ -1889,14 +1918,13 @@ public class PineVM : IPineVM
 
                             PineValue resultValue = PineValue.EmptyList;
 
-                            if (KernelFunction.SignedIntegerFromValueRelaxed(takeCountValue) is { } takeCount &&
-                                KernelFunction.SignedIntegerFromValueRelaxed(skipCountValue) is { } skipCount)
+                            if (KernelFunction.SignedIntegerFromValueRelaxed(takeCountValue) is { } takeCount)
                             {
                                 resultValue =
-                                    FusedSkipAndTake(
-                                        prevValue,
-                                        skipCount: (int)skipCount,
-                                        takeCount: (int)takeCount);
+                                    KernelFunctionFused.SkipAndTake(
+                                        takeCount: (int)takeCount,
+                                        skipCountValue: skipCountValue,
+                                        prevValue);
                             }
 
                             currentFrame.PushInstructionResult(resultValue);
@@ -1915,16 +1943,11 @@ public class PineVM : IPineVM
 
                             var prevValue = currentFrame.PopTopmostFromStack();
 
-                            PineValue resultValue = PineValue.EmptyList;
-
-                            if (KernelFunction.SignedIntegerFromValueRelaxed(skipCountValue) is { } skipCount)
-                            {
-                                resultValue =
-                                    FusedSkipAndTake(
-                                        prevValue,
-                                        skipCount: (int)skipCount,
-                                        takeCount: takeCount);
-                            }
+                            var resultValue =
+                                KernelFunctionFused.SkipAndTake(
+                                    takeCount: takeCount,
+                                    skipCountValue: skipCountValue,
+                                    prevValue);
 
                             currentFrame.PushInstructionResult(resultValue);
 
@@ -2357,7 +2380,7 @@ public class PineVM : IPineVM
                                 followingInstruction.Kind is StackInstructionKind.Return;
 
                             {
-                                if (invokePrecompiledOrBuildStackFrame(
+                                if (InvokePrecompiledOrBuildStackFrame(
                                     expressionValue: expressionValue,
                                     parseOk,
                                     environmentValue,
@@ -2421,7 +2444,7 @@ public class PineVM : IPineVM
                             var left = currentFrame.PopTopmostFromStack();
 
                             var resultValue =
-                                KernelFunctionSpecialized.bit_and_binary(left, right);
+                                KernelFunctionSpecialized.bit_and(left, right);
 
                             currentFrame.PushInstructionResult(resultValue);
 
@@ -2437,7 +2460,7 @@ public class PineVM : IPineVM
                             var left = currentFrame.PopTopmostFromStack();
 
                             var resultValue =
-                                KernelFunctionSpecialized.bit_and_binary(left, right);
+                                KernelFunctionSpecialized.bit_and(left, right);
 
                             currentFrame.PushInstructionResult(resultValue);
 
@@ -2450,7 +2473,7 @@ public class PineVM : IPineVM
                             var left = currentFrame.PopTopmostFromStack();
 
                             var resultValue =
-                                KernelFunctionSpecialized.bit_or_binary(left, right);
+                                KernelFunctionSpecialized.bit_or(left, right);
 
                             currentFrame.PushInstructionResult(resultValue);
 
@@ -2466,7 +2489,7 @@ public class PineVM : IPineVM
                             var left = currentFrame.PopTopmostFromStack();
 
                             var resultValue =
-                                KernelFunctionSpecialized.bit_or_binary(left, right);
+                                KernelFunctionSpecialized.bit_or(left, right);
 
                             currentFrame.PushInstructionResult(resultValue);
 
@@ -2479,7 +2502,7 @@ public class PineVM : IPineVM
                             var left = currentFrame.PopTopmostFromStack();
 
                             var resultValue =
-                                KernelFunctionSpecialized.bit_xor_binary(left, right);
+                                KernelFunctionSpecialized.bit_xor(left, right);
 
                             currentFrame.PushInstructionResult(resultValue);
 
@@ -2504,13 +2527,10 @@ public class PineVM : IPineVM
 
                             PineValue resultValue = PineValue.EmptyList;
 
-                            if (value is PineValue.BlobValue blobValue)
+                            if (KernelFunction.SignedIntegerFromValueRelaxed(shiftValue) is { } shiftCount)
                             {
-                                if (KernelFunction.SignedIntegerFromValueRelaxed(shiftValue) is { } shiftCount)
-                                {
-                                    resultValue =
-                                        KernelFunctionSpecialized.bit_shift_left(shiftCount, blobValue);
-                                }
+                                resultValue =
+                                    KernelFunctionSpecialized.bit_shift_left(shiftCount, value);
                             }
 
                             currentFrame.PushInstructionResult(resultValue);
@@ -2527,13 +2547,8 @@ public class PineVM : IPineVM
 
                             var value = currentFrame.PopTopmostFromStack();
 
-                            PineValue resultValue = PineValue.EmptyList;
-
-                            if (value is PineValue.BlobValue blobValue)
-                            {
-                                resultValue =
-                                    KernelFunctionSpecialized.bit_shift_left(shiftCount, blobValue);
-                            }
+                            var resultValue =
+                                KernelFunctionSpecialized.bit_shift_left(shiftCount, value);
 
                             currentFrame.PushInstructionResult(resultValue);
 
@@ -2547,13 +2562,10 @@ public class PineVM : IPineVM
 
                             PineValue resultValue = PineValue.EmptyList;
 
-                            if (value is PineValue.BlobValue blobValue)
+                            if (KernelFunction.SignedIntegerFromValueRelaxed(shiftValue) is { } shiftCount)
                             {
-                                if (KernelFunction.SignedIntegerFromValueRelaxed(shiftValue) is { } shiftCount)
-                                {
-                                    resultValue =
-                                        KernelFunctionSpecialized.bit_shift_right(shiftCount, blobValue);
-                                }
+                                resultValue =
+                                    KernelFunctionSpecialized.bit_shift_right(shiftCount, value);
                             }
 
                             currentFrame.PushInstructionResult(resultValue);
@@ -2570,13 +2582,8 @@ public class PineVM : IPineVM
 
                             var value = currentFrame.PopTopmostFromStack();
 
-                            PineValue resultValue = PineValue.EmptyList;
-
-                            if (value is PineValue.BlobValue blobValue)
-                            {
-                                resultValue =
-                                    KernelFunctionSpecialized.bit_shift_right(shiftCount, blobValue);
-                            }
+                            var resultValue =
+                                KernelFunctionSpecialized.bit_shift_right(shiftCount, value);
 
                             currentFrame.PushInstructionResult(resultValue);
 
@@ -3009,89 +3016,6 @@ public class PineVM : IPineVM
             KernelFunction.ApplyKernelFunctionGeneric(
                 function: application.Function,
                 inputValue: inputValue);
-    }
-
-    public static PineValue FusedSkipAndTake(PineValue argument, int skipCount, int takeCount)
-    {
-        skipCount =
-            skipCount < 0 ? 0 : skipCount;
-
-        if (argument is PineValue.ListValue argumentList)
-        {
-            var takeLimit =
-                argumentList.Items.Length - skipCount;
-
-            takeCount =
-                takeLimit < takeCount
-                ?
-                takeLimit
-                :
-                takeCount;
-
-            if (takeCount < 1)
-                return PineValue.EmptyList;
-
-            if (skipCount is 0 && takeCount == argumentList.Items.Length)
-                return argument;
-
-            var slicedItems = new PineValue[takeCount];
-
-            for (var i = 0; i < takeCount; ++i)
-            {
-                slicedItems[i] = argumentList.Items.Span[skipCount + i];
-            }
-
-            return PineValue.List(slicedItems);
-        }
-
-        if (argument is PineValue.BlobValue argumentBlob)
-        {
-            var takeLimit =
-                argumentBlob.Bytes.Length - skipCount;
-
-            takeCount =
-                takeLimit < takeCount
-                ?
-                takeLimit
-                :
-                takeCount;
-
-            if (takeCount < 1)
-                return PineValue.EmptyBlob;
-
-            if (skipCount is 0 && takeCount == argumentBlob.Bytes.Length)
-                return argument;
-
-            var slicedBytes =
-                argumentBlob.Bytes.Slice(start: skipCount, length: takeCount);
-
-            return PineValue.Blob(slicedBytes);
-        }
-
-        throw new NotImplementedException(
-            "Unexpected argument type: " + argument.GetType());
-    }
-
-    public static PineValue ValueFromPathInValueOrEmptyList(
-        PineValue environment,
-        ReadOnlySpan<int> path)
-    {
-        var currentNode = environment;
-
-        for (var i = 0; i < path.Length; i++)
-        {
-            if (currentNode is not PineValue.ListValue listValue)
-                return PineValue.EmptyList;
-
-            var skipCount = path[i];
-
-            if (skipCount >= listValue.Items.Length)
-                return PineValue.EmptyList;
-
-            currentNode = listValue.Items.Span[skipCount < 0 ? 0 : skipCount];
-        }
-
-        return currentNode;
     }
 
     public PineValue EvaluateConditionalExpression(
